@@ -11,6 +11,7 @@
 #    hogspot --top 20         # items per section in the full report (default: 15)
 #    hogspot --report FILE    # saves the full report to a file (markdown)
 #    hogspot --quick          # skips slow scans (projects and huge files)
+#    hogspot --projects DIR   # scan only projects under DIR
 #    hogspot --detail         # breaks down what is inside the dev caches
 #    hogspot --no-menu        # print only, no questions at the end
 #    hogspot --no-color       # no colors
@@ -29,6 +30,8 @@ set -uo pipefail
 TOP_N=15
 REPORT_FILE=""
 QUICK=0
+PROJECTS_ONLY=0
+PROJECT_ROOT=$HOME
 DETAIL=0
 FULL=0
 MENU=1
@@ -39,6 +42,9 @@ while [[ $# -gt 0 ]]; do
     --top)       TOP_N="$2"; shift 2 ;;
     --report)    REPORT_FILE="$2"; shift 2 ;;
     --quick)     QUICK=1; shift ;;
+    --projects)
+      [[ -n "${2:-}" && "$2" != --* ]] || { echo "--projects requires a directory" >&2; exit 1; }
+      PROJECT_ROOT="$2"; PROJECTS_ONLY=1; shift 2 ;;
     --detail)    DETAIL=1; shift ;;
     --full)      FULL=1; shift ;;
     --no-menu)   MENU=0; shift ;;
@@ -53,6 +59,19 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if [[ $PROJECTS_ONLY -eq 1 && $QUICK -eq 1 ]]; then
+  echo "--quick skips projects. Use --projects DIR without --quick for a focused scan." >&2
+  exit 1
+fi
+PROJECT_PHYSICAL_ROOT=$(CDPATH='' cd -P -- "$PROJECT_ROOT" 2>/dev/null && printf '%s/' "$PWD")
+PROJECT_PHYSICAL_ROOT=${PROJECT_PHYSICAL_ROOT%/}
+if [[ $PROJECTS_ONLY -eq 1 ]]; then
+  PROJECT_ROOT="$PROJECT_PHYSICAL_ROOT"
+  [[ -n "$PROJECT_ROOT" && "$PROJECT_ROOT" != *[[:cntrl:]]* && -r "$PROJECT_ROOT" && -x "$PROJECT_ROOT" ]] || {
+    echo "--projects needs a readable directory with a printable path" >&2; exit 1;
+  }
+fi
+
 if ! [[ "$TOP_N" =~ ^[1-9][0-9]*$ ]]; then
   echo "Invalid value for --top: $TOP_N (expected a number > 0)" >&2
   exit 1
@@ -66,6 +85,9 @@ case "$(uname -s)" in
     echo "hogspot supports macOS and Linux (detected: $(uname -s))" >&2
     exit 1 ;;
 esac
+
+DU_FILES0=0
+if [[ $QUICK -eq 0 && "$(du --version 2>/dev/null)" == *"GNU coreutils"* ]]; then DU_FILES0=1; fi
 
 # System package manager (Linux) — defines the suggested commands
 PKG=""
@@ -181,6 +203,14 @@ status() {
 OPPS_FILE=$(mktemp)
 BLIND_FILE=$(mktemp)   # what was left out of the count (no root, daemon stopped...)
 FULL_OUT=$(mktemp)     # full report, section by section
+NODE_MODULES_FILE=$(mktemp)  # scan sizes and paths, largest first
+BUILDS_FILE=$(mktemp)
+NODE_MODULES_ACTION='# Choose project folders in the interactive menu. For manual cleanup, run rm -rf -- node_modules inside the chosen project.'
+BUILDS_ACTION='# Choose build folders in the interactive menu. The next build regenerates them.'
+
+is_project_action() {
+  [[ "$1" == "$NODE_MODULES_ACTION" || "$1" == "$BUILDS_ACTION" ]]
+}
 
 # Risk levels:
 #   SAFE     — regenerates on its own (cache, build artifact, trash)
@@ -189,10 +219,11 @@ FULL_OUT=$(mktemp)     # full report, section by section
 #
 # register_opp <bytes> <risk> <path-or-empty> <description> <command>
 # path is used to deduplicate overlapping items in the final ranking.
-# Silently ignored if bytes is empty/zero/invalid.
+# Keep the project picker available even for empty directories.
 register_opp() {
   local bytes="$1" risk="$2" path="$3" desc="$4" cmd="$5"
-  [[ -z "$bytes" || ! "$bytes" =~ ^[0-9]+$ || "$bytes" -le 0 ]] && return 0
+  [[ "$bytes" =~ ^[0-9]+$ ]] || return 0
+  [[ "$bytes" -gt 0 ]] || is_project_action "$cmd" || return 0
   printf '%s\t%s\t%s\t%s\t%s\n' "$bytes" "$risk" "$path" "$desc" "$cmd" >> "$OPPS_FILE"
 }
 
@@ -335,7 +366,7 @@ container_df_bytes() {
 # become exit so they don't override the cleanup in --report mode)
 cleanup() {
   [[ -t 2 ]] && printf '\r\033[K' >&2
-  rm -f "$OPPS_FILE" "$BLIND_FILE" "$FULL_OUT"
+  rm -f "$OPPS_FILE" "$BLIND_FILE" "$FULL_OUT" "$NODE_MODULES_FILE" "$BUILDS_FILE"
   return 0
 }
 trap cleanup EXIT
@@ -463,57 +494,81 @@ under_any() {
   return 1
 }
 
-# Lists the 10 biggest folders of a group (one per line) and leaves the total
-# in GROUP_COUNT/GROUP_BYTES for the caller to register
-dir_group() {
-  local list="$1" p kb
-  GROUP_COUNT=0 GROUP_BYTES=0
-  [[ -n "$list" ]] || return 0
-  GROUP_COUNT=$(printf '%s' "$list" | grep -c .)
-  while IFS= read -r p; do
-    [[ -n "$p" ]] && du -sk "$p" 2>/dev/null
-  done <<< "$list" \
-    | sort -rn \
-    | head -10 \
-    | while IFS=$'\t' read -r kb p; do
-        printf '  %8s  %s%s%s\n' "$(human_bytes $((kb * 1024)))" "$C_DIM" "$p" "$C_RESET"
-      done
-  # Total in a single call: du counts hardlinks once (pnpm's node_modules
-  # point to the store, and adding folder by folder would inflate the number)
-  kb=$(printf '%s' "$list" | tr '\n' '\0' | xargs -0 du -skc 2>/dev/null \
-    | awk -F'\t' '$2 == "total" { s += $1 } END { print s + 0 }')
-  GROUP_BYTES=$((kb * 1024))
+# GNU du accepts an unbounded stream of names in one process. BSD du takes
+# arguments, so xargs batches only when the platform's command size requires it.
+du_project_list() {
+  if [[ $DU_FILES0 -eq 1 ]]; then
+    tr '\n' '\0' | LC_ALL=C du "$1" --files0-from=- 2>/dev/null
+  else
+    tr '\n' '\0' | LC_ALL=C xargs -0 du "$1" 2>/dev/null
+  fi
 }
 
-# A single pass over $HOME looking for project junk: node_modules, build
+# Input is a nonempty newline-terminated list of paths without control characters.
+group_size_kb() {
+  du_project_list -skc \
+    | awk -F'\t' '$2 == "total" { s += $1 } END { printf "%.0f\n", s }'
+}
+
+# Standalone sizes are what the picker shows for each choice.
+rank_project_dirs() {
+  local path
+  while IFS= read -r path; do
+    [[ -n "$path" ]] || continue
+    du -sk "$path" 2>/dev/null
+  done | sort -rn > "$1"
+}
+
+# Charge shared hard links once, starting with the SAFE build group. Each
+# row gives the kind, folder count and bytes it adds to the summary.
+project_group_sizes() {
+  [[ -s "$BUILDS_FILE" || -s "$NODE_MODULES_FILE" ]] || return 0
+  cut -f2- "$BUILDS_FILE" "$NODE_MODULES_FILE" | du_project_list -sk \
+    | awk -F'\t' '
+      { kind = ($2 ~ /\/node_modules$/) ? "node_modules" : "Build artifacts"
+        count[kind]++; kb[kind]+=$1 }
+      function emit(k) { if (count[k]) printf "%s\t%d\t%.0f\n", k, count[k], kb[k]*1024 }
+      END { emit("node_modules"); emit("Build artifacts") }'
+}
+
+# A single pass over the scan root looking for project junk: node_modules, build
 # artifacts and git worktrees. Skips the hidden folders at the top of the
 # home (tool caches have their own section, and the global node_modules of
 # nvm/mise is not disposable) and app areas (~/Library, ~/snap).
 # Worktrees count whole as REVIEW; what is inside them is not counted
 # again in the node_modules/builds totals.
 scan_projects() {
-  local list p gitdir wts="" nm_list="" art_list="" kb wt main ct days dirty info now wt_cmd
-  # shellcheck disable=SC2086
-  list=$(find "$HOME" $XDEV \
-      \( -path "$HOME/.*" -o -path "$HOME/Library" -o -path "$HOME/snap" -o -path "$HOME/go/pkg" \
-         -o \( -name .git -type d \) \) -prune -o \
+  local list="" p gitdir wts="" nm_list="" art_list="" kb wt main ct days dirty info now wt_cmd
+  local kind count bytes file risk action home_prune=()
+  [[ -n "$PROJECT_PHYSICAL_ROOT" ]] || { register_blind "Projects: cannot open the scan root"; return; }
+  if [[ $PROJECTS_ONLY -eq 0 || "$PROJECT_PHYSICAL_ROOT" == "$(cd -P -- "$HOME" && pwd -P)" ]]; then
+    home_prune=(-path './.*' -o -path './Library' -o -path './snap' -o -path './go/pkg' -o)
+  fi
+  # shellcheck disable=SC2086  # $XDEV is a single flag (or empty)
+  while IFS= read -r -d '' p; do
+    p="${PROJECT_ROOT%/}/${p#./}"
+    # The report and menu store one tab-separated record per line.
+    if [[ "$p" == *[[:cntrl:]]* ]]; then
+      register_blind "Project paths containing control characters were skipped"
+      continue
+    fi
+    if [[ "${p##*/}" == .git ]]; then
+      # Submodules point to .git/modules, linked worktrees to .git/worktrees.
+      gitdir=$(sed -n 's/^gitdir: //p' "$p" 2>/dev/null)
+      [[ "$gitdir" == */worktrees/* && "${p%/*}" != "$PROJECT_ROOT" ]] && wts+="${p%/*}"$'\n'
+    else
+      list+="$p"$'\n'
+    fi
+  done < <(cd -- "$PROJECT_ROOT" && find . $XDEV \
+      \( ${home_prune[@]+"${home_prune[@]}"} \( -name .git -type d \) \) -prune -o \
       \( -type d \( -name node_modules -o -name .next -o -name .nuxt -o -name .svelte-kit \
-                   -o -name .turbo -o -name .parcel-cache -o -name target \) -prune -print \) -o \
-      \( -type f -name .git -print \) 2>/dev/null)
-
-  # In a worktree .git is a file "gitdir: <repo>/.git/worktrees/<name>"
-  # (in a submodule it's also a file, but it points to .git/modules)
-  while IFS= read -r p; do
-    [[ "$(basename "$p")" == .git && -f "$p" ]] || continue
-    gitdir=$(sed -n 's/^gitdir: //p' "$p" 2>/dev/null)
-    [[ "$gitdir" == */worktrees/* ]] && wts+="$(dirname "$p")"$'\n'
-  done <<< "$list"
+                   -o -name .turbo -o -name .parcel-cache -o -name target \) -prune -print0 \) -o \
+      \( -type f -name .git -print0 \) 2>/dev/null)
 
   while IFS= read -r p; do
     [[ -n "$p" ]] || continue
     under_any "$p" "$wts" && continue
-    case "$(basename "$p")" in
-      .git) ;;
+    case "${p##*/}" in
       node_modules) nm_list+="$p"$'\n' ;;
       target)  # Rust/Maven builds only; 'target' is too common a name
         [[ -f "$(dirname "$p")/Cargo.toml" || -f "$(dirname "$p")/pom.xml" ]] && art_list+="$p"$'\n' ;;
@@ -521,24 +576,23 @@ scan_projects() {
     esac
   done <<< "$list"
 
-  note "node_modules (top 10):"
-  if [[ -n "$nm_list" ]]; then
-    dir_group "$nm_list"
-    out "  ${C_BOLD}Total: ${GROUP_COUNT} folder(s), $(human_bytes "$GROUP_BYTES")${C_RESET}"
-    register_opp "$GROUP_BYTES" "SAFE" "" "node_modules: ${GROUP_COUNT} project folder(s)" \
-      "rm -rf <project>/node_modules  # in idle projects; npm/pnpm install brings it back"
-  else
-    note "  (none)"
-  fi
-
-  if [[ -n "$art_list" ]]; then
-    out ""
-    note "Build artifacts (.next, .turbo, Rust/Maven target/...) — top 10:"
-    dir_group "$art_list"
-    out "  ${C_BOLD}Total: ${GROUP_COUNT} folder(s), $(human_bytes "$GROUP_BYTES")${C_RESET}"
-    register_opp "$GROUP_BYTES" "SAFE" "" "Build artifacts: ${GROUP_COUNT} folder(s)" \
-      "rm -rf <folder>  # the next build regenerates it (Rust: cargo clean; Maven: mvn clean)"
-  fi
+  rank_project_dirs "$NODE_MODULES_FILE" <<< "$nm_list"
+  rank_project_dirs "$BUILDS_FILE" <<< "$art_list"
+  [[ -s "$NODE_MODULES_FILE" ]] || note "  No project node_modules found."
+  while IFS=$'\t' read -r kind count bytes; do
+    if [[ "$kind" == node_modules ]]; then
+      file="$NODE_MODULES_FILE" risk=MODERATE action="$NODE_MODULES_ACTION"
+    else
+      file="$BUILDS_FILE" risk=SAFE action="$BUILDS_ACTION"
+    fi
+    note "$kind (top $TOP_N):"
+    while IFS=$'\t' read -r kb p; do
+      printf '  %8s  %s\n' "$(human_bytes "$((kb * 1024))")" "$p"
+      if [[ $PROJECTS_ONLY -eq 1 || $FULL -eq 1 || -n "$REPORT_FILE" ]]; then project_context "$p"; fi
+    done < <(head -n "$TOP_N" "$file")
+    out "  ${C_BOLD}Total: $count folder(s), $(human_bytes "$bytes")${C_RESET}"
+    register_opp "$bytes" "$risk" "" "$kind: $count project folder(s)" "$action"
+  done < <(project_group_sizes)
 
   if [[ -n "$wts" ]]; then
     out ""
@@ -1758,6 +1812,13 @@ print_header() {
 # freeable finding goes to $OPPS_FILE; the summary at the end comes from there.
 full_report() {
 
+if [[ $PROJECTS_ONLY -eq 1 ]]; then
+  section "Project scan"
+  printf '  Folder: %s\n' "$PROJECT_ROOT"
+  run_spun "scanning projects..." scan_projects
+  return
+fi
+
 if [[ $OS == macos ]] && ! has_full_disk_access; then
   out ""
   out "${C_YELLOW}⚠ Terminal has no Full Disk Access — areas like Mail/Messages/Safari won't be"
@@ -1795,7 +1856,7 @@ run_spun "scanning \$HOME..." top_children "$HOME" "$TOP_N"
 dl_label=$(tilde "$DOWNLOADS_DIR")
 section "Downloads — big files (>100 MB)"
 if [[ -d "$DOWNLOADS_DIR" ]]; then
-  dl_bytes=$(run_spun "measuring $dl_label..." du -sk "$DOWNLOADS_DIR" 2>/dev/null | awk '{print $1*1024}')
+  dl_bytes=$(run_spun "measuring $dl_label..." du -sk "$DOWNLOADS_DIR" 2>/dev/null | awk '{printf "%.0f\n", $1*1024}')
   dl_total=$(human_bytes "${dl_bytes:-0}")
   out "  ${C_DIM}Folder total ($dl_label):${C_RESET} ${C_BOLD}${dl_total}${C_RESET}"
   out ""
@@ -2011,6 +2072,33 @@ IT_BYTES=() IT_RISK=() IT_PATH=() IT_DESC=() IT_CMD=() IT_DONE=()
 SUM_SAFE=0 SUM_MODERATE=0 SUM_REVIEW=0
 SMALL_STATS=""   # "risk<TAB>count<TAB>bytes" of the items below MIN_SUMMARY_BYTES
 
+# Project folders stay selectable even inside another item such as Downloads.
+# Its remaining bytes belong to that item. Measure its covered folders together
+# so hard links within the parent are deducted only once.
+account_project_paths() {
+  if [[ ! -s "$NODE_MODULES_FILE" && ! -s "$BUILDS_FILE" ]]; then
+    cat "$OPPS_FILE"
+    return
+  fi
+  local projects=() bytes risk path desc cmd project covered kb
+  while IFS=$'\t' read -r kb project; do projects+=("$project"); done < <(cat "$NODE_MODULES_FILE" "$BUILDS_FILE")
+  while IFS=$'\037' read -r bytes risk path desc cmd; do
+    if [[ -n "$path" && "$risk" != TWEAK ]]; then
+      covered=""
+      for project in "${projects[@]}"; do
+        [[ "$path" == "$project" || "$path" == "$project"/* ]] && continue 2
+        [[ "$project" == "${path%/}/"* ]] && covered+="$project"$'\n'
+      done
+      if [[ -n "$covered" ]]; then
+        kb=$(printf '%s' "$covered" | group_size_kb)
+        bytes=$((bytes - kb * 1024))
+        [[ $bytes -gt 0 ]] || continue
+      fi
+    fi
+    printf '%s\t%s\t%s\t%s\t%s\n' "$bytes" "$risk" "$path" "$desc" "$cmd"
+  done < <(tr '\t' '\037' < "$OPPS_FILE")
+}
+
 build_items() {
   local kept g bytes risk path desc cmd
   [[ -s "$OPPS_FILE" ]] || return 0
@@ -2019,7 +2107,8 @@ build_items() {
   # dropped (the ancestor already counts those bytes). Exception: if the descendant
   # covers >=90% of the ancestor, it replaces it — same space with more
   # specific advice (e.g. MobileSync/Backup inside Application Support).
-  kept=$(LC_ALL=C sort -t$'\t' -k3,3 -k5,5 "$OPPS_FILE" | awk -F'\t' '
+  kept=$(account_project_paths | awk -F'\t' '{print $3 "/\t" $0}' |
+    LC_ALL=C sort -t$'\t' -k1,1 -k6,6 | cut -f2- | awk -F'\t' '
     function flush() { if (root_line != "") print root_line }
     BEGIN { root_path = ""; root_line = "" }
     {
@@ -2037,23 +2126,23 @@ build_items() {
 
   read -r SUM_SAFE SUM_MODERATE SUM_REVIEW <<< "$(awk -F'\t' '
     { s[$2] += $1 }
-    END { printf "%d %d %d\n", s["SAFE"]+0, s["MODERATE"]+0, s["REVIEW"]+0 }
+    END { printf "%.0f %.0f %.0f\n", s["SAFE"]+0, s["MODERATE"]+0, s["REVIEW"]+0 }
   ' <<< "$kept")"
 
   # Biggest first, one line per description (in case the same item gets in
   # twice); the small ones become a statistic, the rest become items. \037 as
   # separator: read would collapse consecutive tabs, and the path may be empty.
   kept=$(sort -t$'\t' -k1,1nr <<< "$kept" | awk -F'\t' '!seen[$4]++')
-  SMALL_STATS=$(awk -F'\t' -v min="$MIN_SUMMARY_BYTES" '
-    $2 != "TWEAK" && $1 < min { n[$2]++; b[$2] += $1 }
-    END { for (r in n) printf "%s\t%d\t%d\n", r, n[r], b[r] }
+  SMALL_STATS=$(awk -F'\t' -v min="$MIN_SUMMARY_BYTES" -v deps="$NODE_MODULES_ACTION" -v builds="$BUILDS_ACTION" '
+    $2 != "TWEAK" && $5 != deps && $5 != builds && $1 < min { n[$2]++; b[$2] += $1 }
+    END { for (r in n) printf "%s\t%d\t%.0f\n", r, n[r], b[r] }
   ' <<< "$kept")
   while IFS=$'\037' read -r g bytes risk path desc cmd; do
     [[ -n "$risk" ]] || continue
     IT_BYTES+=("$bytes"); IT_RISK+=("$risk"); IT_PATH+=("$path")
     IT_DESC+=("$desc"); IT_CMD+=("$cmd"); IT_DONE+=(0)
-  done < <(awk -F'\t' -v OFS=$'\037' -v min="$MIN_SUMMARY_BYTES" '
-      $2 != "TWEAK" && $1 < min { next }
+  done < <(awk -F'\t' -v OFS=$'\037' -v min="$MIN_SUMMARY_BYTES" -v deps="$NODE_MODULES_ACTION" -v builds="$BUILDS_ACTION" '
+      $2 != "TWEAK" && $5 != deps && $5 != builds && $1 < min { next }
       { g = ($2 == "SAFE") ? 1 : ($2 == "MODERATE") ? 2 : ($2 == "REVIEW") ? 3 : 4
         print g, $1, $2, $3, $4, $5 }
     ' <<< "$kept" | sort -s -t$'\037' -k1,1n)
@@ -2111,16 +2200,21 @@ home_on_other_disk() {
 
 # free_delta <label> <free_kb before> <path> — how much the disk gained
 free_delta() {
-  local after delta
+  local after delta change
   after=$(avail_kb "$3")
-  delta=$(( (${after:-0} - ${2:-0}) * 1024 ))
-  if [[ $delta -gt 0 ]]; then
-    printf '  %sFree now (%s): %s (+%s)%s\n' "$C_BOLD" "$1" \
-      "$(human_bytes $(( ${after:-0} * 1024 )))" "$(human_bytes "$delta")" "$C_RESET"
-  else
-    printf '  Free now (%s): %s %s(no change)%s\n' "$1" \
-      "$(human_bytes $(( ${after:-0} * 1024 )))" "$C_DIM" "$C_RESET"
+  if ! [[ "$after" =~ ^[0-9]+$ && "$2" =~ ^[0-9]+$ ]]; then
+    printf '  Free space change (%s): unavailable\n' "$1"
+    return
   fi
+  delta=$(( (after - $2) * 1024 ))
+  if [[ $delta -gt 0 ]]; then
+    change="+$(human_bytes "$delta")"
+  elif [[ $delta -lt 0 ]]; then
+    change="-$(human_bytes "$((-delta))")"
+  else
+    change="no change"
+  fi
+  printf '  %sFree now (%s): %s (%s)%s\n' "$C_BOLD" "$1" "$(human_bytes "$((after * 1024))")" "$change" "$C_RESET"
 }
 
 # disk_line <path> <label>
@@ -2196,6 +2290,8 @@ print_items() {
       printf '   %s%3d.%s %9s  %s' "$C_BOLD" $((i + 1)) "$C_RESET" "$size" "${IT_DESC[$i]}"
       if [[ ${IT_DONE[$i]} -eq 1 ]]; then
         printf '  %s✓ done%s' "$C_GREEN" "$C_RESET"
+      elif [[ $show_cmds -eq 0 ]] && is_project_action "${IT_CMD[$i]}"; then
+        printf '  %s(choose folders)%s' "$C_DIM" "$C_RESET"
       elif [[ $show_cmds -eq 0 ]] && ! item_runnable "$i"; then
         printf '  %s(manual)%s' "$C_DIM" "$C_RESET"
       fi
@@ -2213,7 +2309,11 @@ print_summary() {
   main=$(main_fs_path)
 
   section "Summary"
-  if [[ $OS == macos ]]; then
+  if [[ $PROJECTS_ONLY -eq 1 ]]; then
+    main="$PROJECT_ROOT"
+    disk_line "$main" "Disk for $(tilde "$main")"
+    [[ $OS == macos ]] && same_fs=0  # the scan may include mounted volumes
+  elif [[ $OS == macos ]]; then
     disk_line "$main" "Disk (APFS container)"
   else
     disk_line / "Disk (/)"
@@ -2250,7 +2350,7 @@ print_summary() {
     note "  (estimates: overlapping items count once)"
   fi
 
-  if [[ ${#IT_DESC[@]} -gt 0 ]]; then
+  if [[ -n "${IT_DESC[0]:-}" ]]; then
     section "What can be cleaned"
     print_items "$show_cmds" | sed '1{/^$/d;}'
   fi
@@ -2280,19 +2380,23 @@ write_report() {
 # MENU
 # =============================================================================
 
-# "1 3 5-7" or "1,3" → indexes (base 0), one per line; fails if anything is invalid
+# "1 3 5-7" or "1,3" → unique indexes (base 0); fails if anything is invalid
 parse_selection() {
-  local tok a b k n=${#IT_DESC[@]}
-  for tok in $(printf '%s' "$1" | tr ',' ' '); do
-    if [[ "$tok" =~ ^[0-9]+$ ]]; then
-      a=$((10#$tok)); b=$a
-    elif [[ "$tok" =~ ^([0-9]+)-([0-9]+)$ ]]; then
-      a=$((10#${BASH_REMATCH[1]})); b=$((10#${BASH_REMATCH[2]}))
-    else
-      return 1
-    fi
-    [[ $a -ge 1 && $a -le $b && $b -le $n ]] || return 1
-    for ((k = a; k <= b; k++)); do echo $((k - 1)); done
+  local tok a b k n="$2" tokens=() seen=()
+  read -r -a tokens <<< "${1//,/ }"
+  [[ -n "${tokens[0]:-}" ]] || return 1
+  for tok in "${tokens[@]}"; do
+    [[ "$tok" =~ ^0*([1-9][0-9]*)(-0*([1-9][0-9]*))?$ ]] || return 1
+    a=${BASH_REMATCH[1]}
+    b=${BASH_REMATCH[3]:-$a}
+    # Reject oversized numbers before shell arithmetic can wrap them.
+    [[ ${#a} -le ${#n} && ${#b} -le ${#n} ]] || return 1
+    [[ $a -le $b && $b -le $n ]] || return 1
+    for ((k = a; k <= b; k++)); do
+      [[ -n "${seen[k]:-}" ]] && continue
+      seen[k]=1
+      echo $((k - 1))
+    done
   done
 }
 
@@ -2350,11 +2454,15 @@ show_item() {
 
 # Runs the (already confirmed) items by index and shows how much the disk gained
 run_items() {
-  local i code rc main before before_home=0 label="disk"
+  local i code rc main before before_home="" label="disk"
   main=$(main_fs_path)
-  [[ $OS == linux ]] && label="/"
+  if [[ $PROJECTS_ONLY -eq 1 ]]; then
+    main="$PROJECT_ROOT"; label=$(tilde "$main")
+  elif [[ $OS == linux ]]; then
+    label="/"
+    home_on_other_disk && before_home=$(avail_kb "$HOME")
+  fi
   before=$(avail_kb "$main")
-  home_on_other_disk && before_home=$(avail_kb "$HOME")
   for i in "$@"; do
     code=$(cmd_code "${IT_CMD[$i]}")
     out ""
@@ -2368,6 +2476,7 @@ run_items() {
     fi
     rc=$?
     if [[ $rc -eq 0 ]]; then
+      set_item_bytes "$i" 0
       IT_DONE[i]=1
       printf '  %s✓ %s%s\n' "$C_GREEN" "${IT_DESC[$i]}" "$C_RESET"
     else
@@ -2376,20 +2485,218 @@ run_items() {
   done
   out ""
   free_delta "$label" "$before" "$main"
-  home_on_other_disk && free_delta "\$HOME" "$before_home" "$HOME"
+  [[ -n "$before_home" ]] && free_delta "\$HOME" "$before_home" "$HOME"
+  refresh_project_items
   return 0
+}
+
+# The caller uses a subshell to pin the original parent before removing a
+# literal directory entry. Reject symlink swaps and recheck build markers.
+enter_project_parent() {
+  local path="$1" action="$2" parent="${1%/*}" root="${PROJECT_ROOT%/}" leaf="${1##*/}" expected
+  [[ "$path" == "$root/"* ]] || return 1
+  cd -P -- "${parent:-/}" || return 1
+  expected="${PROJECT_PHYSICAL_ROOT%/}${parent#"$root"}"
+  [[ "$PWD" == "${expected:-/}" ]] || return 1
+  [[ -d "$leaf" && ! -L "$leaf" ]] || return 1
+  if [[ "$action" == "$NODE_MODULES_ACTION" ]]; then
+    [[ "$leaf" == node_modules ]]
+  else
+    case "$leaf" in
+      .next|.nuxt|.svelte-kit|.turbo|.parcel-cache) return 0 ;;
+      target) [[ -f Cargo.toml || -f pom.xml ]] ;;
+      *) return 1 ;;
+    esac
+  fi
+}
+
+remove_project_folder() (
+  enter_project_parent "$1" "$2" || return 1
+  if [[ $EUID -eq 0 && -n "${SUDO_USER:-}" ]]; then
+    sudo -u "$SUDO_USER" rm -rf -- "${1##*/}"
+  else
+    rm -rf -- "${1##*/}"
+  fi
+)
+
+# Use the nearest lockfile, including a workspace lock above a package.
+restore_hint() {
+  local dir="$1" boundary="$2" lock install locks cmd
+  while [[ -n "$dir" ]]; do
+    locks="" cmd=""
+    for lock in npm-shrinkwrap.json package-lock.json pnpm-lock.yaml yarn.lock bun.lock bun.lockb; do
+      [[ -f "$dir/$lock" ]] || continue
+      locks="${locks:+$locks, }$lock"
+      case "$lock" in
+        npm-shrinkwrap.json|package-lock.json) install="npm ci" ;;
+        pnpm-lock.yaml) install="pnpm install --frozen-lockfile" ;;
+        yarn.lock) install="yarn install" ;;
+        bun.lock*) install="bun install --frozen-lockfile" ;;
+      esac
+      if [[ -z "$cmd" || "$cmd" == "$install" ]]; then cmd="$install"; else cmd=ambiguous; fi
+    done
+    if [[ -n "$locks" ]]; then
+      if [[ "$cmd" == ambiguous ]]; then
+        printf '         Lockfiles: %s in %s (check the package manager)\n' "$locks" "$(tilde "$dir")"
+      elif [[ ! -f "$dir/package.json" ]]; then
+        printf '         Lockfile: %s in %s (package.json missing)\n' "$locks" "$(tilde "$dir")"
+      elif [[ "$dir" != "$1" && ! -f "$dir/pnpm-workspace.yaml" ]] &&
+           ! grep -Eq '"workspaces"[[:space:]]*:' "$dir/package.json"; then
+        printf '         Lockfile: %s in %s (verify this project belongs to that workspace)\n' "$locks" "$(tilde "$dir")"
+      else
+        printf '         Restore: %s in %s (%s)\n' "$cmd" "$(tilde "$dir")" "$locks"
+      fi
+      return
+    fi
+    [[ "$dir" == "$boundary" || "$dir" == / ]] && break
+    dir=${dir%/*}; dir=${dir:-/}
+  done
+  printf '         Restore: no lockfile found. See the project instructions.\n'
+}
+
+project_context() {
+  local parent="${1%/*}" repo="" commit changes state
+  parent=$(cd -P -- "${parent:-/}" && pwd -P) || return
+  if command -v git >/dev/null 2>&1; then
+    repo=$(git -C "$parent" rev-parse --show-toplevel 2>/dev/null) || repo=""
+  fi
+  if [[ -n "$repo" ]]; then
+    commit=$(git -C "$parent" log -1 --format=%cs -- . 2>/dev/null)
+    if changes=$(git --no-optional-locks -c core.fsmonitor=false -C "$parent" status --porcelain -- . 2>/dev/null); then
+      if [[ -n "$changes" ]]; then state="local changes"; else state="clean"; fi
+    else
+      state="status unavailable"
+    fi
+    printf '         Git: last commit %s, %s\n' "${commit:-unavailable}" "$state"
+  else
+    printf '         Git: no repository information\n'
+  fi
+  if [[ "${1##*/}" == node_modules ]]; then
+    restore_hint "$parent" "${repo:-$PROJECT_PHYSICAL_ROOT}"
+  fi
+}
+
+set_item_bytes() {
+  local i="$1" bytes="$2" delta
+  delta=$((bytes - IT_BYTES[i]))
+  case "${IT_RISK[i]}" in
+    SAFE) SUM_SAFE=$((SUM_SAFE + delta)) ;;
+    MODERATE) SUM_MODERATE=$((SUM_MODERATE + delta)) ;;
+    REVIEW) SUM_REVIEW=$((SUM_REVIEW + delta)) ;;
+  esac
+  IT_BYTES[i]=$bytes
+}
+
+# Refresh only the original candidates. Keep menu numbers stable, including
+# when the user selected several actions in the same prompt.
+refresh_project_items() {
+  local action file remaining kb path sizes i kind count bytes
+  [[ -s "$NODE_MODULES_FILE" || -s "$BUILDS_FILE" ]] || return 0
+  for file in "$NODE_MODULES_FILE" "$BUILDS_FILE"; do
+    action="$NODE_MODULES_ACTION"
+    [[ "$file" == "$BUILDS_FILE" ]] && action="$BUILDS_ACTION"
+    remaining=""
+    while IFS=$'\t' read -r kb path; do
+      (enter_project_parent "$path" "$action") && remaining+="$path"$'\n'
+    done < "$file"
+    rank_project_dirs "$file" <<< "$remaining"
+  done
+  sizes=$(project_group_sizes)
+  for ((i=0; i<${#IT_CMD[@]}; i++)); do
+    case "${IT_CMD[i]}" in
+      "$NODE_MODULES_ACTION") kind=node_modules ;;
+      "$BUILDS_ACTION") kind="Build artifacts" ;;
+      *) continue ;;
+    esac
+    read -r count bytes <<< "$(awk -F'\t' -v k="$kind" '$1 == k {print $2, $3}' <<< "$sizes")"
+    set_item_bytes "$i" "${bytes:-0}"
+    IT_DESC[i]="$kind: ${count:-0} project folder(s)"
+    IT_DONE[i]=$(( ${count:-0} == 0 ))
+  done
+}
+
+select_project_folders() {
+  local item="$1" action="${IT_CMD[$1]}" file="$NODE_MODULES_FILE" title="Project node_modules"
+  local paths=() kb path modified line sel i chosen="" available=0 size="size unavailable"
+  local parent device devices=" " disk_paths=() before=()
+  if [[ "$action" == "$BUILDS_ACTION" ]]; then file="$BUILDS_FILE"; title="Build artifacts"; fi
+  out ""
+  printf '  %s%s%s\n' "$C_BOLD" "$title" "$C_RESET"
+  printf '       %10s  %-10s  %s\n' "Scan size" "Modified" "Folder"
+  while IFS=$'\t' read -r kb path; do
+    (enter_project_parent "$path" "$action") || continue
+    if [[ $OS == macos ]]; then
+      modified=$(stat -f '%Sm' -t '%Y-%m-%d' "$path" 2>/dev/null)
+    else
+      modified=$(stat -c '%y' "$path" 2>/dev/null)
+    fi
+    paths+=("$path")
+    available=$((available + 1))
+    printf '  %3d. %10s  %-10s  %s\n' "$available" "$(human_bytes "$((kb * 1024))")" \
+      "${modified%% *}" "$(tilde "$path")"
+    project_context "$path"
+  done < "$file"
+  if [[ $available -eq 0 ]]; then
+    note "  No scanned folders remain in this group."
+    refresh_project_items
+    return 0
+  fi
+  while :; do
+    printf '  Choose folders (e.g. 1 3-5, Enter to go back): '
+    IFS= read -r line && [[ -n "$line" ]] || return 0
+    if sel=$(parse_selection "$line" "$available"); then break; fi
+    printf '  Invalid selection. Choose numbers from 1 to %d.\n' "$available"
+  done
+  for i in $sel; do
+    path=${paths[i]}
+    chosen+="$path"$'\n'
+    printf '    rm -rf -- %q\n' "$path"
+  done
+  if kb=$(printf '%s' "$chosen" | group_size_kb); then
+    size="$(human_bytes "$((kb * 1024))") total"
+  fi
+  note "  Files shared with other folders may stay on disk."
+  confirm "Remove the selected folders ($size)?" || { note "  Nothing was removed."; return 0; }
+  for i in $sel; do
+    path=${paths[i]}
+    parent=${path%/*}
+    parent=${parent:-/}
+    if [[ $OS == macos ]]; then device=$(stat -f %d "$parent" 2>/dev/null); else device=$(stat -c %d "$parent" 2>/dev/null); fi
+    if [[ -n "$device" && "$devices" != *" $device "* ]]; then
+      devices+="$device "
+      disk_paths+=("$parent"); before+=("$(avail_kb "$parent")")
+    fi
+    if remove_project_folder "$path" "$action"; then
+      printf '  %s✓ Removed %s%s\n' "$C_GREEN" "$(tilde "$path")" "$C_RESET"
+    else
+      printf '  %s✗ Could not remove %s%s\n' "$C_RED" "$(tilde "$path")" "$C_RESET"
+    fi
+  done
+  for i in "${!disk_paths[@]}"; do
+    free_delta "$(tilde "${disk_paths[i]}")" "${before[i]}" "${disk_paths[i]}"
+  done
+  refresh_project_items
+  printf '  Remaining: %s (%s)\n' "${IT_DESC[item]}" "$(human_bytes "${IT_BYTES[item]}")"
 }
 
 # Shows the details of the chosen items and offers to run the ones that have a command
 select_items() {
   local sel i count run=() bytes=0 review=0 prompt
-  if ! sel=$(parse_selection "$1") || [[ -z "$sel" ]]; then
+  if ! sel=$(parse_selection "$1" "${#IT_DESC[@]}") || [[ -z "$sel" ]]; then
     printf '  %sNot a valid choice: "%s". Use numbers from the list (1 to %d), like 2 or 1 3 5-7.%s\n' \
       "$C_YELLOW" "$1" "${#IT_DESC[@]}" "$C_RESET"
     return 0
   fi
   count=$(printf '%s\n' "$sel" | grep -c .)
   for i in $sel; do
+    if is_project_action "${IT_CMD[i]}"; then
+      select_project_folders "$i"
+      count=$((count - 1))
+    fi
+  done
+  [[ $count -gt 0 ]] || return 0
+  for i in $sel; do
+    is_project_action "${IT_CMD[i]}" && continue
     show_item "$i" "$([[ $count -le 3 ]] && echo 1 || echo 0)"
     [[ ${IT_DONE[$i]} -eq 1 ]] && { note "     (already run in this session)"; continue; }
     item_runnable "$i" || continue
@@ -2398,7 +2705,7 @@ select_items() {
     [[ "${IT_RISK[$i]}" == REVIEW ]] && review=1
   done
   out ""
-  if [[ ${#run[@]} -eq 0 ]]; then
+  if [[ -z "${run[0]:-}" ]]; then
     note "  Nothing here for hogspot to run."
     return 0
   fi
@@ -2424,7 +2731,7 @@ run_all_safe() {
     printf '   %s%3d.%s %9s  %s\n' "$C_BOLD" $((i + 1)) "$C_RESET" "$(human_bytes "${IT_BYTES[$i]}")" "${IT_DESC[$i]}"
     printf '                 %s$ %s%s\n' "$C_DIM" "$(cmd_code "${IT_CMD[$i]}")" "$C_RESET"
   done
-  if [[ ${#run[@]} -eq 0 ]]; then
+  if [[ -z "${run[0]:-}" ]]; then
     note "  No pending SAFE item that hogspot knows how to run."
     return 0
   fi
@@ -2457,7 +2764,7 @@ save_report_prompt() {
 
 menu() {
   local line
-  [[ ${#IT_DESC[@]} -gt 0 ]] || return 0
+  [[ -n "${IT_DESC[0]:-}" ]] || return 0
   out ""
   out "  Type numbers from the list (e.g. ${C_BOLD}2${C_RESET} or ${C_BOLD}1 3 5-7${C_RESET}) to see details and clean up."
   out "  ${C_BOLD}a${C_RESET} runs all SAFE · ${C_BOLD}l${C_RESET} shows the list · ${C_BOLD}r${C_RESET} full report · ${C_BOLD}s${C_RESET} saves to a file · ${C_BOLD}Enter${C_RESET} quits"

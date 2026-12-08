@@ -52,6 +52,20 @@ hogspot
 It scans the machine, shows a summary of what can be cleaned and opens a menu: type
 an item's number to see what it is, where it lives and the command that frees the space.
 
+**Cleaning up projects?** Run `./hogspot.sh --projects ~/src` to scan that
+directory. Choose **node_modules** under **MODERATE** or **Build artifacts**
+under **SAFE**. Both pickers are also available after a whole-machine scan.
+
+Folders appear largest first, with their paths and modification dates. For Git
+projects, each row shows the latest commit touching that project directory and
+whether it has local changes. For dependencies, the lockfile identifies the
+restore command and where to run it, including the workspace root when applicable.
+
+Enter folder numbers such as `1 3-5`, review the paths and size, then confirm
+with `y`. Enter cancels. After cleanup, the menu shows the remaining count and
+size and the observed change in free space on each affected filesystem. Press
+`l` to see the updated list. The full scan inventory records sizes at scan time.
+
 **In a hurry?** `./hogspot.sh --quick` skips the slow scans (projects and huge
 files across `$HOME`) and finishes in seconds.
 
@@ -137,6 +151,7 @@ the Homebrew dry-runs)? Run it with `--full`, or press `r` in the menu.
 | `--full` | Prints the full report, section by section, before the summary |
 | `--top N` | How many items per section in the full report (default: `15`) |
 | `--quick` | Skips the slow scans (projects — `node_modules`, builds, worktrees — and huge files in `$HOME`) |
+| `--projects DIR` | Scans only project dependencies, build artifacts and linked worktrees under the given directory. Supports `--full`, `--report`, `--top` and `--no-menu`. Use separately from `--quick`. |
 | `--detail` | Breaks down what's inside the dev caches, with a command per subfolder |
 | `--report FILE` | Saves the full report (sections + summary with the commands) as markdown |
 | `--no-menu` | Print only, no menu at the end (the summary then shows each item's command) |
@@ -170,7 +185,7 @@ Each section only shows up if it exists on your machine — no Docker installed,
 | **Homebrew** | Conservative **and** aggressive dry-runs, with the real gain of each; Cellar size and orphaned dependencies | same, if installed |
 | **Containers** | Docker, OrbStack, Colima, Lima | Docker (incl. `/var/lib/containerd`), Podman |
 | **Dev caches** | `.npm`, `.pnpm-store`, `.yarn`, `.gradle`, `.m2`, `.cargo`, `.rustup`, `.nvm`, `.bun`, `go/pkg/mod`, `.cocoapods`, `.minikube`, `.vagrant.d`, Claude Code (old versions and transcripts)… | same + `.conda`, `.nv`, pipenv virtualenvs, `pip --user` packages |
-| **Projects** | `node_modules` (aggregated total), build artifacts (`.next`, `.turbo`, Rust/Maven `target/`), git worktrees with age and local changes | same |
+| **Projects** | Selective cleanup of `node_modules`, `.next`, `.nuxt`, `.svelte-kit`, `.turbo`, `.parcel-cache` and Rust/Maven `target/`. Git activity, dependency restore commands and linked worktrees | same |
 | **Strays** | Single files > 1 GB | same |
 
 ---
@@ -194,6 +209,9 @@ no app recreates that on its own, only cloning again does.
 The summary also **dedups by containment**: if a folder and one of its subfolders are
 both registered, their bytes count once. No adding up to 400 GB on a 460 GB disk.
 Items under 50 MB collapse into a single line per level ("+5 smaller items").
+Both project pickers stay available even for small folders. If Downloads contains
+a project, the summary assigns its dependency and build bytes to the project
+groups and shows the remaining bytes under Downloads.
 
 Besides the three levels, the summary has **Other actions** — tweaks that slow down
 growth or give space back without deleting anything (capping the browser cache, the
@@ -211,11 +229,16 @@ The contract is short:
   `docker system df`, `simctl list`, `git --no-optional-locks status`).
 - **Nothing runs without your confirmation.** The menu shows the exact command before
   asking; the default answer is *no*. A **REVIEW** item only runs if you type `yes`.
-- **What needs judgment stays with you.** Application Support, iPhone backups,
-  project `node_modules` and any command with a blank (`<id>`, `<project>`) show up
+- **What needs judgment stays with you.** Application Support, iPhone backups
+  and any command with a blank (`<id>`, `<project>`) show up
   as *manual*: hogspot shows the instruction and runs nothing.
-- **Suspicious paths don't become commands.** If a folder name has quotes, `$` or a
-  backtick, the item can't be run from the menu — inside the quotes, that would become code.
+- **Project dependencies and builds require a selection.** The bulk SAFE action
+  skips both pickers. Restore dependencies with the project's package manager.
+  Hard links shared with other folders or a package store can reduce the disk
+  space recovered.
+- **Folder names stay literal in the project picker.** It passes paths as
+  arguments. For cleanup commands interpreted by a shell, the menu checks
+  registered paths for double quotes, `$`, backticks and backslashes.
 - **Outside a terminal, it only prints.** In a pipe, in CI or with `--no-menu` there is no menu.
 - **No network.** It downloads nothing, sends no telemetry, never asks for your email.
 - **No daemon.** It runs, shows, exits.
