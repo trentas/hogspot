@@ -251,6 +251,38 @@ shell_safe() {
   return 0
 }
 
+# Running as root via sudo, the tools of the home still run as its owner —
+# otherwise pip/npm/brew would clean (or create) root's stuff
+as_home_owner() {
+  if [[ $EUID -eq 0 && -n "${SUDO_USER:-}" ]]; then
+    sudo -u "$SUDO_USER" env HOME="$HOME" PATH="$PATH" "$@"
+  else
+    "$@"
+  fi
+}
+
+# Asks a tool something during the scan. Version managers download a missing
+# version when their shim is called; here they must not.
+probe() {
+  as_home_owner env MISE_OFFLINE=1 MISE_NOT_FOUND_AUTO_INSTALL=false MISE_EXEC_AUTO_INSTALL=false \
+    COREPACK_ENABLE_NETWORK=0 GOTOOLCHAIN=local "$@" </dev/null
+}
+
+# Why a tool can't run here (nothing when it can). Being on the PATH is not
+# enough: a mise/asdf/pyenv shim exists even with no version behind it.
+tool_problem() {
+  local tool="$1" arg=--version err
+  command -v "$tool" >/dev/null 2>&1 || { echo "$tool is not on the PATH"; return 0; }
+  case "$tool" in
+    npm|npx|pnpm|yarn|bun|pip|uv|conda|pod|pre-commit|minikube|vagrant) ;;
+    go) arg=version ;;
+    *) return 0 ;;
+  esac
+  err=$(probe "$tool" "$arg" 2>&1 >/dev/null) && return 0
+  err=$(printf '%s\n' "$err" | awk 'NF { print substr($0, 1, 200); exit }' | tr -d '[:cntrl:]')
+  echo "$tool is on the PATH but doesn't run${err:+ ($err)}"
+}
+
 # Caches that must NOT be deleted blindly: they hold iCloud/system state
 # and deleting them triggers a re-sync or odd behavior.
 RISKY_CACHE_RE='com\.apple\.bird|CloudDocs|com\.apple\.cloudd|com\.apple\.Safari|com\.apple\.homed|FamilyCircle'
@@ -332,6 +364,7 @@ refine_appdata_item() {
   [[ $OS == linux ]] || return 0
   case "$(basename "$1")" in
     claude) printf -- '-\t%s\n' "Claude Code: only old versions count, in the dev caches section" ;;
+    pnpm)   printf -- '-\t%s\n' "pnpm: each store counts separately, in the dev caches section" ;;
   esac
   return 0
 }
@@ -638,6 +671,49 @@ detail_item() {
   return 0
 }
 
+# Every pnpm at hand: the one on the PATH and the newest of each major in mise
+pnpm_commands() {
+  command -v pnpm >/dev/null 2>&1 && echo pnpm
+  command -v mise >/dev/null 2>&1 || return 0
+  (cd "$HOME" && probe mise ls --installed pnpm 2>/dev/null) \
+    | awk '$1 == "pnpm" && $2 ~ /^[0-9]+\.[0-9.]+$/ { print $2 }' \
+    | sort -t. -k1,1nr -k2,2nr -k3,3nr \
+    | awk -F. '!seen[$1]++ { print "mise x pnpm@" $0 " -- pnpm" }'
+}
+
+# pnpm_for_store <dir with the stores> <vN> — the pnpm command that uses that
+# store. With --store-dir, 'store path' only prints: without it, pnpm writes a
+# test file. It runs from $HOME so a project's pinned version doesn't interfere.
+pnpm_for_store() {
+  local base="$1" version="$2" cmd got
+  while IFS= read -r cmd; do
+    # shellcheck disable=SC2086  # the words of $cmd are separate arguments
+    got=$(cd "$HOME" && probe $cmd --store-dir "$base" store path 2>/dev/null | tail -n 1)
+    [[ "${got##*/}" == "$version" ]] && { printf '%s\n' "$cmd"; return 0; }
+  done < <(pnpm_commands)
+  return 1
+}
+
+# One item per pnpm store: each pnpm only prunes the store version it uses, so
+# a single 'pnpm store prune' leaves the others untouched.
+# Returns 1 when there is no versioned store → the caller registers the generic one.
+pnpm_stores() {
+  local base="$1" risk="$2" store version pnpm cmd found=1
+  for store in "$base"/v[0-9]*; do
+    [[ -d "$store" ]] || continue
+    found=0
+    version=${store##*/}
+    if pnpm=$(pnpm_for_store "$base" "$version"); then
+      cmd="cd ~ && $pnpm store prune --store-dir \"$base\"  # space shared with the node_modules of your projects doesn't come back; they keep working"
+    else
+      cmd="# no pnpm that runs here uses store $version. Install one that does and run: pnpm store prune --store-dir \"$base\""
+    fi
+    detail_item "$store" "$risk" "pnpm store: $(tilde "$store")" "$cmd"
+  done
+  [[ $found -eq 0 && $DETAIL -eq 1 ]] && note "              tip: delete node_modules of dead projects before the prune"
+  return $found
+}
+
 # Internal breakdown of known dev caches (--detail mode).
 # Registers opportunities per subfolder — more precise than the whole dir
 # (e.g. inside ~/.npm, _cacache is SAFE; inside ~/.cargo, the
@@ -649,10 +725,6 @@ detail_dev_cache() {
     .npm)
       detail_item "$p/_cacache" "SAFE" "npm cache (~/.npm/_cacache)" "npm cache clean --force"
       detail_item "$p/_npx"     "SAFE" "npx packages (~/.npm/_npx)"  "rm -rf \"$p/_npx\"  # reinstalled when used"
-      ;;
-    Library/pnpm|.local/share/pnpm)
-      detail_item "$p/store" "MODERATE" "pnpm store" "pnpm store prune  # removes only orphaned packages"
-      [[ -d "$p/store" ]] && note "              tip: delete node_modules of dead projects before the prune"
       ;;
     .gradle)
       detail_item "$p/caches"        "MODERATE" "Gradle caches"                  "rm -rf \"$p/caches\"  # a rebuild downloads them again"
@@ -1099,6 +1171,32 @@ fi
 
 # --- System (Linux): packages, logs and crashes -------------------------------
 
+# 'paccache -rk1' only removes old versions, so the size of the folder doesn't
+# say what it frees; its dry run does (and needs no root). Removing the latest
+# versions too is a separate item.
+pacman_cache() {
+  local dir kb bytes old
+  dir=$(pacman-conf CacheDir 2>/dev/null | head -n 1)
+  dir=${dir:-/var/cache/pacman/pkg}; dir=${dir%/}
+  sys_report_dir "$dir" "-" "" ""
+  kb=$(du -sk "$dir" 2>/dev/null | awk '{print $1}')
+  [[ ${kb:-0} -ge $MIN_LIST_KB ]] || return 0
+  bytes=$((kb * 1024))
+  if ! command -v paccache >/dev/null 2>&1; then
+    register_opp "$bytes" "MODERATE" "$dir" "pacman cache: every downloaded package" \
+      "sudo pacman -Scc  # answer y to empty the cache; reinstalling or downgrading a package downloads it again"
+    return 0
+  fi
+  # "==> finished dry run: 5 candidates (disk space saved: 1.2 GiB)"
+  old=$(LC_ALL=C paccache -dk1 2>&1 | sed -n 's/.*disk space saved: \([^)]*\)).*/\1/p')
+  old=$(parse_size_to_bytes "${old:-0}")
+  # No path: both items are in the same folder and the dedup would drop one
+  register_opp "$old" "SAFE" "" "pacman cache: old package versions" \
+    "sudo paccache -rk1  # keeps the latest version of each package"
+  register_opp "$((bytes > old ? bytes - old : 0))" "MODERATE" "$dir" "pacman cache: latest version of each package" \
+    "sudo paccache -rk0  # empties the cache; reinstalling or downgrading a package downloads it again"
+}
+
 section_linux_system() {
 
 section "System — packages, logs and crashes"
@@ -1115,8 +1213,7 @@ case "$PKG" in
   dnf)
     sys_report_dir /var/cache/dnf "SAFE" "dnf cache" "sudo dnf clean all" ;;
   pacman)
-    sys_report_dir /var/cache/pacman/pkg "SAFE" "pacman cache" \
-      "sudo paccache -rk1  # keeps the latest version of each package" ;;
+    pacman_cache ;;
 esac
 
 # Orphaned packages and old kernels: ask apt itself (the simulation runs
@@ -1988,6 +2085,10 @@ for entry in "${dev_dirs[@]}"; do
   b=$(du -sk "$p" 2>/dev/null | awk '{print $1*1024}')
   [[ ${b:-0} -ge $((MIN_LIST_KB * 1024)) ]] || continue
   printf "  %8s  ~/%s\n" "$(human_bytes "$b")" "$d"
+  case "$d" in
+    .pnpm-store)                    pnpm_stores "$p" "$dev_risk" && continue ;;
+    Library/pnpm|.local/share/pnpm) pnpm_stores "$p/store" "$dev_risk" && continue ;;
+  esac
   if [[ $DETAIL -eq 1 ]] && detail_dev_cache "$d" "$p"; then
     continue  # the breakdown already registered more specific opportunities
   fi
@@ -2148,6 +2249,23 @@ build_items() {
     ' <<< "$kept" | sort -s -t$'\037' -k1,1n)
 }
 
+# An item whose tool doesn't run becomes an instruction that says why, instead
+# of a command that fails after the confirmation. Each tool is asked once.
+check_item_tools() {
+  local i tool problem asked=$'\n' re='^[A-Za-z0-9_][A-Za-z0-9_.+-]*$'
+  for ((i = 0; i < ${#IT_CMD[@]}; i++)); do
+    item_runnable "$i" || continue
+    read -r tool _ <<< "$(cmd_code "${IT_CMD[i]}")"
+    [[ "$tool" =~ $re && "$tool" != sudo ]] || continue
+    if [[ "$asked" != *$'\n'"$tool"$'\t'* ]]; then
+      asked+="$tool"$'\t'"$(tool_problem "$tool")"$'\n'
+    fi
+    problem=${asked#*$'\n'"$tool"$'\t'}
+    problem=${problem%%$'\n'*}
+    [[ -z "$problem" ]] || IT_CMD[i]="# $problem. When it works, run: ${IT_CMD[i]}"
+  done
+}
+
 risk_color() {
   case "$1" in
     SAFE)     printf '%s' "$C_GREEN" ;;
@@ -2217,6 +2335,69 @@ free_delta() {
   printf '  %sFree now (%s): %s (%s)%s\n' "$C_BOLD" "$1" "$(human_bytes "$((after * 1024))")" "$change" "$C_RESET"
 }
 
+# What may be holding the space of files that were already deleted
+space_held_hint() {
+  local fs="" list=""
+  if [[ $OS == macos ]]; then
+    if [[ "$(tmutil listlocalsnapshots / 2>/dev/null)" == *com.apple.TimeMachine* ]]; then
+      note "    Local Time Machine snapshots may still hold it; macOS deletes them on its own."
+      note "    To see them: tmutil listlocalsnapshots /"
+      return 0
+    fi
+  else
+    # not df -T: it doesn't know the type of a Btrfs subvolume without its own mount
+    fs=$(stat -f -c %T "$1" 2>/dev/null)
+  fi
+  case "$fs" in
+    btrfs)
+      list="sudo btrfs subvolume list -s /"
+      command -v snapper >/dev/null 2>&1 && list="sudo snapper list" ;;
+    zfs) list="zfs list -t snapshot" ;;
+  esac
+  if [[ -n "$list" ]]; then
+    note "    Snapshots ($fs) may still hold it: the space only comes back when they go too."
+    note "    To see them: $list"
+    note "    They are your restore points: delete only the ones you won't go back to."
+  else
+    note "    Part of it may be shared with other folders, on another disk or open in a program,"
+    note "    or the command found less to delete than the size of the folder suggests."
+  fi
+}
+
+# Shows how much each disk gained and says so when it is far from expected.
+# report_gain <expected bytes> <label> <free_kb before> <path> [<label> <before> <path>]...
+report_gain() {
+  local expected="$1" tries=0 gain after i
+  shift
+  local disks=("$@")
+  while :; do
+    gain=0
+    for ((i = 0; i < ${#disks[@]}; i += 3)); do
+      # Btrfs only returns the space of deleted files at its next commit (up to 30 s)
+      if [[ $tries -eq 0 ]]; then
+        if [[ $OS == linux ]]; then sync -f "${disks[i+2]}" 2>/dev/null; else sync 2>/dev/null; fi
+      fi
+      after=$(avail_kb "${disks[i+2]}")
+      [[ "$after" =~ ^[0-9]+$ && "${disks[i+1]}" =~ ^[0-9]+$ ]] || continue
+      gain=$((gain + (after - disks[i+1]) * 1024))
+    done
+    # Small cleanups get lost in what other programs write meanwhile
+    [[ $expected -ge $MIN_SUMMARY_BYTES && $gain -lt $((expected * 8 / 10)) && $tries -lt 10 ]] || break
+    [[ $tries -eq 0 ]] && note "  Waiting for the disk to give the space back..."
+    sleep 1
+    tries=$((tries + 1))
+  done
+  for ((i = 0; i < ${#disks[@]}; i += 3)); do
+    free_delta "${disks[i]}" "${disks[i+1]}" "${disks[i+2]}"
+  done
+  if [[ $expected -ge $MIN_SUMMARY_BYTES && $gain -lt $((expected / 2)) ]]; then
+    printf '  %s⚠ Expected ~%s, but the disk gained %s.%s\n' "$C_YELLOW" "$(human_bytes "$expected")" \
+      "$(if [[ $gain -gt 0 ]]; then echo "only $(human_bytes "$gain")"; else echo nothing; fi)" "$C_RESET"
+    space_held_hint "${disks[2]}"
+  fi
+  return 0
+}
+
 # disk_line <path> <label>
 disk_line() {
   local size used avail pct denom
@@ -2260,6 +2441,18 @@ item_runnable() {
   [[ -z "${IT_PATH[$1]}" ]] || shell_safe "${IT_PATH[$1]}"
 }
 
+# pnpm decides what to prune and may share blocks with projects: the size of
+# the store is the most it can free, not an estimate.
+is_upper_bound() {
+  [[ "$1" == *"pnpm store prune"* ]]
+}
+
+# frees_text <bytes> <1 = upper bound>
+frees_text() {
+  if [[ $2 -eq 1 ]]; then printf 'frees up to %s' "$(human_bytes "$1")"
+  else printf 'frees ~%s' "$(human_bytes "$1")"; fi
+}
+
 # Numbered list, by risk group. $1 = 1 shows each item's command
 # (without the menu, it's the only way to get to it).
 print_items() {
@@ -2294,6 +2487,8 @@ print_items() {
         printf '  %s(choose folders)%s' "$C_DIM" "$C_RESET"
       elif [[ $show_cmds -eq 0 ]] && ! item_runnable "$i"; then
         printf '  %s(manual)%s' "$C_DIM" "$C_RESET"
+      elif is_upper_bound "${IT_CMD[$i]}"; then
+        printf '  %s(at most)%s' "$C_DIM" "$C_RESET"
       fi
       printf '\n'
       [[ $show_cmds -eq 1 ]] && printf '                 %s↳ %s%s\n' "$C_DIM" "${IT_CMD[$i]}" "$C_RESET"
@@ -2424,6 +2619,7 @@ inner_top() {
 show_item() {
   local i="$1" code note path="${IT_PATH[$1]}" size="" kb p
   [[ ${IT_BYTES[$i]} -gt 0 ]] && size=$(human_bytes "${IT_BYTES[$i]}")
+  [[ -n "$size" ]] && is_upper_bound "${IT_CMD[$i]}" && size="up to $size"
   code=$(cmd_code "${IT_CMD[$i]}")
   note=$(cmd_note "${IT_CMD[$i]}")
   out ""
@@ -2454,28 +2650,24 @@ show_item() {
 
 # Runs the (already confirmed) items by index and shows how much the disk gained
 run_items() {
-  local i code rc main before before_home="" label="disk"
+  local i code rc main label="disk" expected=0 disks=()
   main=$(main_fs_path)
   if [[ $PROJECTS_ONLY -eq 1 ]]; then
     main="$PROJECT_ROOT"; label=$(tilde "$main")
   elif [[ $OS == linux ]]; then
     label="/"
-    home_on_other_disk && before_home=$(avail_kb "$HOME")
+    home_on_other_disk && disks=("\$HOME" "$(avail_kb "$HOME")" "$HOME")
   fi
-  before=$(avail_kb "$main")
+  disks=("$label" "$(avail_kb "$main")" "$main" ${disks[@]+"${disks[@]}"})
   for i in "$@"; do
     code=$(cmd_code "${IT_CMD[$i]}")
     out ""
     printf '  %s$ %s%s\n' "$C_BOLD" "$code" "$C_RESET"
-    # Running as root via sudo, whatever doesn't ask for sudo runs as the owner
-    # of the home — otherwise pip/npm/brew would clean (or create) root's stuff
-    if [[ $EUID -eq 0 && -n "${SUDO_USER:-}" && "$code" != sudo\ * ]]; then
-      sudo -u "$SUDO_USER" env HOME="$HOME" PATH="$PATH" bash -c "$code"
-    else
-      bash -c "$code"
-    fi
+    if [[ "$code" == sudo\ * ]]; then bash -c "$code"; else as_home_owner bash -c "$code"; fi
     rc=$?
     if [[ $rc -eq 0 ]]; then
+      # Tweaks free space later, and an upper bound promises nothing
+      [[ "${IT_RISK[i]}" == TWEAK ]] || is_upper_bound "${IT_CMD[i]}" || expected=$((expected + IT_BYTES[i]))
       set_item_bytes "$i" 0
       IT_DONE[i]=1
       printf '  %s✓ %s%s\n' "$C_GREEN" "${IT_DESC[$i]}" "$C_RESET"
@@ -2484,8 +2676,7 @@ run_items() {
     fi
   done
   out ""
-  free_delta "$label" "$before" "$main"
-  [[ -n "$before_home" ]] && free_delta "\$HOME" "$before_home" "$HOME"
+  report_gain "$expected" "${disks[@]}"
   refresh_project_items
   return 0
 }
@@ -2618,7 +2809,7 @@ refresh_project_items() {
 select_project_folders() {
   local item="$1" action="${IT_CMD[$1]}" file="$NODE_MODULES_FILE" title="Project node_modules"
   local paths=() kb path modified line sel i chosen="" available=0 size="size unavailable"
-  local parent device devices=" " disk_paths=() before=()
+  local parent device devices=" " disks=() expected=0
   if [[ "$action" == "$BUILDS_ACTION" ]]; then file="$BUILDS_FILE"; title="Build artifacts"; fi
   out ""
   printf '  %s%s%s\n' "$C_BOLD" "$title" "$C_RESET"
@@ -2653,7 +2844,8 @@ select_project_folders() {
     printf '    rm -rf -- %q\n' "$path"
   done
   if kb=$(printf '%s' "$chosen" | group_size_kb); then
-    size="$(human_bytes "$((kb * 1024))") total"
+    expected=$((kb * 1024))
+    size="$(human_bytes "$expected") total"
   fi
   note "  Files shared with other folders may stay on disk."
   confirm "Remove the selected folders ($size)?" || { note "  Nothing was removed."; return 0; }
@@ -2664,24 +2856,23 @@ select_project_folders() {
     if [[ $OS == macos ]]; then device=$(stat -f %d "$parent" 2>/dev/null); else device=$(stat -c %d "$parent" 2>/dev/null); fi
     if [[ -n "$device" && "$devices" != *" $device "* ]]; then
       devices+="$device "
-      disk_paths+=("$parent"); before+=("$(avail_kb "$parent")")
+      disks+=("$(tilde "$parent")" "$(avail_kb "$parent")" "$parent")
     fi
     if remove_project_folder "$path" "$action"; then
       printf '  %s✓ Removed %s%s\n' "$C_GREEN" "$(tilde "$path")" "$C_RESET"
     else
+      expected=0   # part of it stayed: nothing to compare with
       printf '  %s✗ Could not remove %s%s\n' "$C_RED" "$(tilde "$path")" "$C_RESET"
     fi
   done
-  for i in "${!disk_paths[@]}"; do
-    free_delta "$(tilde "${disk_paths[i]}")" "${before[i]}" "${disk_paths[i]}"
-  done
+  [[ -n "${disks[0]:-}" ]] && report_gain "$expected" "${disks[@]}"
   refresh_project_items
   printf '  Remaining: %s (%s)\n' "${IT_DESC[item]}" "$(human_bytes "${IT_BYTES[item]}")"
 }
 
 # Shows the details of the chosen items and offers to run the ones that have a command
 select_items() {
-  local sel i count run=() bytes=0 review=0 prompt
+  local sel i count run=() bytes=0 review=0 upper=0 prompt
   if ! sel=$(parse_selection "$1" "${#IT_DESC[@]}") || [[ -z "$sel" ]]; then
     printf '  %sNot a valid choice: "%s". Use numbers from the list (1 to %d), like 2 or 1 3 5-7.%s\n' \
       "$C_YELLOW" "$1" "${#IT_DESC[@]}" "$C_RESET"
@@ -2703,6 +2894,7 @@ select_items() {
     run+=("$i")
     bytes=$((bytes + IT_BYTES[i]))
     [[ "${IT_RISK[$i]}" == REVIEW ]] && review=1
+    is_upper_bound "${IT_CMD[i]}" && upper=1
   done
   out ""
   if [[ -z "${run[0]:-}" ]]; then
@@ -2710,7 +2902,7 @@ select_items() {
     return 0
   fi
   prompt="Run ${#run[@]} command(s)"
-  [[ $bytes -gt 0 ]] && prompt+=" (frees ~$(human_bytes "$bytes"))"
+  [[ $bytes -gt 0 ]] && prompt+=" ($(frees_text "$bytes" "$upper"))"
   if [[ $review -eq 1 ]]; then
     confirm "${C_RED}${prompt}? Includes a REVIEW item: what it deletes won't come back.${C_RESET}" "yes" || { note "  Nothing was run."; return 0; }
   else
@@ -2721,13 +2913,14 @@ select_items() {
 
 # Every SAFE item hogspot knows how to run, in a single confirmation
 run_all_safe() {
-  local i n=${#IT_DESC[@]} run=() bytes=0
+  local i n=${#IT_DESC[@]} run=() bytes=0 upper=0
   out ""
   for ((i = 0; i < n; i++)); do
     [[ "${IT_RISK[$i]}" == SAFE && ${IT_DONE[$i]} -eq 0 ]] || continue
     item_runnable "$i" || continue
     run+=("$i")
     bytes=$((bytes + IT_BYTES[i]))
+    is_upper_bound "${IT_CMD[i]}" && upper=1
     printf '   %s%3d.%s %9s  %s\n' "$C_BOLD" $((i + 1)) "$C_RESET" "$(human_bytes "${IT_BYTES[$i]}")" "${IT_DESC[$i]}"
     printf '                 %s$ %s%s\n' "$C_DIM" "$(cmd_code "${IT_CMD[$i]}")" "$C_RESET"
   done
@@ -2736,7 +2929,7 @@ run_all_safe() {
     return 0
   fi
   out ""
-  confirm "Run these ${#run[@]} command(s) (frees ~$(human_bytes "$bytes"))?" || { note "  Nothing was run."; return 0; }
+  confirm "Run these ${#run[@]} command(s) ($(frees_text "$bytes" "$upper"))?" || { note "  Nothing was run."; return 0; }
   run_items "${run[@]}"
 }
 
@@ -2800,6 +2993,7 @@ fi
 SHOW_STATUS=0 STATUS_MSG=""
 
 build_items
+check_item_tools
 print_summary $((1 - MENU))
 out ""
 out "${C_GREEN}✓ Scan finished in ${SECONDS} s.${C_RESET}"

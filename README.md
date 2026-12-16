@@ -179,12 +179,12 @@ Each section only shows up if it exists on your machine — no Docker installed,
 | **User caches** | `~/Library/Caches` | `~/.cache` (`$XDG_CACHE_HOME`) |
 | **App data** | `~/Library/Application Support` | `~/.local/share` |
 | **Packaged apps** | `~/Library/Containers` | Flatpak (`~/.var/app`) and Snap (`~/snap`) |
-| **System** | Logs in `~/Library/Logs` | apt/dnf/pacman cache, `apt autoremove` (orphans and old kernels, by apt itself), biggest installed packages, installed snaps, disabled revisions and orphaned snapd downloads, install seed, systemd journal (warns when it has no limit), huge `/var/log` files one by one, core dumps, apport, root's caches (`/root/.cache`, `/root/go`) |
+| **System** | Logs in `~/Library/Logs` | apt/dnf/pacman cache (for pacman, what `paccache` would really free, apart from the rest), `apt autoremove` (orphans and old kernels, by apt itself), biggest installed packages, installed snaps, disabled revisions and orphaned snapd downloads, install seed, systemd journal (warns when it has no limit), huge `/var/log` files one by one, core dumps, apport, root's caches (`/root/.cache`, `/root/go`) |
 | **Xcode / iOS** | DerivedData, Archives, DeviceSupport, unavailable simulators, `unusable` runtimes, MobileSync backups | — |
 | **Browsers** | Chrome: HTTP cache, PWAs, `component_crx_cache` | Chrome, Chromium, Brave, Edge, Vivaldi, Firefox (incl. snap and Flatpak) |
 | **Homebrew** | Conservative **and** aggressive dry-runs, with the real gain of each; Cellar size and orphaned dependencies | same, if installed |
 | **Containers** | Docker, OrbStack, Colima, Lima | Docker (incl. `/var/lib/containerd`), Podman |
-| **Dev caches** | `.npm`, `.pnpm-store`, `.yarn`, `.gradle`, `.m2`, `.cargo`, `.rustup`, `.nvm`, `.bun`, `go/pkg/mod`, `.cocoapods`, `.minikube`, `.vagrant.d`, Claude Code (old versions and transcripts)… | same + `.conda`, `.nv`, pipenv virtualenvs, `pip --user` packages |
+| **Dev caches** | `.npm`, each pnpm store (with the pnpm version that prunes it, found through `mise` if needed), `.yarn`, `.gradle`, `.m2`, `.cargo`, `.rustup`, `.nvm`, `.bun`, `go/pkg/mod`, `.cocoapods`, `.minikube`, `.vagrant.d`, Claude Code (old versions and transcripts)… | same + `.conda`, `.nv`, pipenv virtualenvs, `pip --user` packages |
 | **Projects** | Selective cleanup of `node_modules`, `.next`, `.nuxt`, `.svelte-kit`, `.turbo`, `.parcel-cache` and Rust/Maven `target/`. Git activity, dependency restore commands and linked worktrees | same |
 | **Strays** | Single files > 1 GB | same |
 
@@ -225,13 +225,19 @@ what the scan couldn't measure (no root, Docker stopped, `--quick`).
 The contract is short:
 
 - **The scan changes nothing.** It only calls `du`, `find`, `df` and the tools'
-  official dry-runs (`brew cleanup -n`, `apt-get -s autoremove`,
-  `docker system df`, `simctl list`, `git --no-optional-locks status`).
+  official dry-runs (`brew cleanup -n`, `apt-get -s autoremove`, `paccache -d`,
+  `docker system df`, `simctl list`, `git --no-optional-locks status`), plus
+  `--version`, `mise ls` and `pnpm store path` to find out which tools run here.
 - **Nothing runs without your confirmation.** The menu shows the exact command before
   asking; the default answer is *no*. A **REVIEW** item only runs if you type `yes`.
 - **What needs judgment stays with you.** Application Support, iPhone backups
   and any command with a blank (`<id>`, `<project>`) show up
   as *manual*: hogspot shows the instruction and runs nothing.
+- **It checks what you really got back.** After cleaning, it waits for the disk to update
+  and compares. If the gain is far below the estimate, it says so and points to the likely
+  cause, such as Btrfs snapshots that still hold the deleted files.
+- **A tool that doesn't run isn't offered.** If `npm`, `pip` or `go` is missing, or is a
+  version manager shim with no version behind it, the item shows up as *manual* with the reason.
 - **Project dependencies and builds require a selection.** The bulk SAFE action
   skips both pickers. Restore dependencies with the project's package manager.
   Hard links shared with other folders or a package store can reduce the disk
@@ -285,7 +291,7 @@ before you sell your Mac. In the menu, `s` does the same.
 | **OS** | macOS (any recent version) or Linux — Ubuntu/Debian first, but Fedora and Arch are detected too |
 | **Shell** | `bash` 3.2+ (the one that ships with macOS; no bash 5 required) |
 | **Tools** | `du`, `find`, `df`, `awk`, `sort` — basic POSIX |
-| **Optional** | `tmutil`, `sw_vers`, `xcrun`, `brew`, `docker`, `git`, `apt-get`, `dpkg`, `snap`, `flatpak`, `journalctl`, `swapon`, `zfs`, `timeshift` — each one is used only if present |
+| **Optional** | `tmutil`, `sw_vers`, `xcrun`, `brew`, `docker`, `git`, `apt-get`, `dpkg`, `snap`, `flatpak`, `journalctl`, `swapon`, `zfs`, `timeshift`, `mise` — each one is used only if present |
 
 ---
 
