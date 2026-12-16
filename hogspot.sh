@@ -10,7 +10,7 @@
 #    hogspot --full           # full report, section by section, before the summary
 #    hogspot --top 20         # items per section in the full report (default: 15)
 #    hogspot --report FILE    # saves the full report to a file (markdown)
-#    hogspot --quick          # skips slow scans (projects and huge files)
+#    hogspot --quick          # skips slow scans (projects, huge files, Btrfs snapshots)
 #    hogspot --projects DIR   # scan only projects under DIR
 #    hogspot --detail         # breaks down what is inside the dev caches
 #    hogspot --no-menu        # print only, no questions at the end
@@ -968,6 +968,11 @@ root_children() {
       done
 }
 
+# The btrfs tool; Debian leaves sbin out of a user's PATH
+btrfs_bin() {
+  command -v btrfs || command -v /usr/sbin/btrfs || command -v /sbin/btrfs
+}
+
 # Device of the mount a path is in, the same for all subvolumes of a Btrfs
 btrfs_mount_dev() {
   findmnt -no MAJ:MIN -T "$1" 2>/dev/null | tr -d ' '
@@ -1122,6 +1127,60 @@ fi
 
 }
 
+# The snapshots snapper keeps of the root, with the space that only each one
+# holds. Fails when they can't be measured.
+snapshots_btrfs() {
+  local btrfs sizes config="" listed="" newest="" num bytes default active date desc label tag
+  if [[ $EUID -ne 0 ]]; then
+    [[ -d /.snapshots ]] && register_blind "Btrfs snapshots: only root can measure them — sudo HOME=\"$HOME\" $0"
+    return 1
+  fi
+  btrfs=$(btrfs_bin) || return 1
+  if [[ $QUICK -eq 1 ]]; then
+    [[ -d /.snapshots ]] && register_blind "--quick: the size of the Btrfs snapshots wasn't measured"
+    return 1
+  fi
+  # Columns: total, exclusive, shared within the set, name
+  sizes=$(run_spun "measuring the Btrfs snapshots... (may take a while)" \
+      "$btrfs" filesystem du -s --raw /.snapshots/*/snapshot 2>/dev/null \
+    | awk '$2 ~ /^[0-9]+$/ && $4 ~ /^\/\.snapshots\/[0-9]+\/snapshot$/ { split($4, p, "/"); print p[3] "\t" $2 }' \
+    | sort -t$'\t' -k2,2nr)
+  [[ -n "$sizes" ]] || return 1
+
+  if command -v snapper >/dev/null 2>&1; then
+    config=$(LC_ALL=C.UTF-8 LANGUAGE=en snapper --csvout --separator '|' list-configs --columns subvolume,config 2>/dev/null \
+      | awk -F'|' '$1 == "/" { print $2; exit }')
+    [[ "$config" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]] || config=""
+  fi
+  if [[ -n "$config" ]]; then
+    listed=$(LC_ALL=C.UTF-8 LANGUAGE=en snapper --iso --csvout --separator '|' -c "$config" \
+      list --columns number,default,active,date,description 2>/dev/null)
+    newest=$(awk -F'|' '$1 ~ /^[0-9]+$/ && $1 > n { n = $1 + 0 } END { print n }' <<< "$listed")
+  fi
+
+  note "  Btrfs snapshots and the space that only each one holds:"
+  while IFS=$'\t' read -r num bytes; do
+    default="" active="" date="" desc=""
+    IFS='|' read -r _ default active date desc <<< "$(awk -F'|' -v n="$num" '$1 == n' <<< "$listed")"
+    desc=$(printf '%s' "$desc" | tr -d '"[:cntrl:]')
+    label="${date%:*}${desc:+  $desc}"
+    tag=""
+    # Offered only when snapper says that it isn't in use, and never the latest
+    if [[ "$active" == yes || "$default" == yes ]]; then tag="in use"
+    elif [[ "$num" == "$newest" ]]; then tag="the latest: your way back, not offered"
+    elif [[ -n "$newest" && "$active" == no && "$default" == no && $bytes -ge $MIN_SUMMARY_BYTES ]]; then
+      register_opp "$bytes" "REVIEW" "" "Btrfs snapshot $num${label:+ ($label)}" \
+        "sudo snapper -c $config delete --sync $num  # loses the way back to the system of that day; your other snapshots stay"
+    fi
+    printf '  %8s  %4s  %s%s\n' "$(human_bytes "$bytes")" "$num" "$label" "${tag:+  ${C_DIM}($tag)${C_RESET}}"
+  done <<< "$sizes"
+  note "  That is the most deleting one can free: compressed files take less than their size."
+  note "  What several snapshots share only comes back when all of them are deleted."
+  [[ -n "$config" ]] && \
+    out "    ${C_BOLD}sudo snapper -c $config delete --sync <number>${C_RESET}   ${C_DIM}# one at a time${C_RESET}"
+  return 0
+}
+
 snapshots_linux() {
 
 snap_found=0
@@ -1167,11 +1226,13 @@ if command -v timeshift >/dev/null 2>&1; then
   done
 fi
 
-# Btrfs — listing subvolumes requires root; just point to the command
+# Btrfs — measured when they are snapper's; otherwise just point to the command
 if [[ "$(df -PT / 2>/dev/null | awk 'NR==2 {print $2}')" == "btrfs" ]]; then
   snap_found=1
-  note "  Root on Btrfs — list the snapshots with:"
-  out "    ${C_BOLD}sudo btrfs subvolume list -s /${C_RESET}"
+  if ! snapshots_btrfs; then
+    note "  Root on Btrfs — list the snapshots with:"
+    out "    ${C_BOLD}sudo btrfs subvolume list -s /${C_RESET}"
+  fi
   out "    ${C_BOLD}sudo btrfs filesystem usage /${C_RESET}   ${C_DIM}# how much is really left${C_RESET}"
 fi
 
@@ -2390,7 +2451,7 @@ shared_kb() {
       | awk '{ here[$1]++; links[$1] = $2; blocks[$1] = $3 }
              END { for (f in here) if (links[f] > here[f]) s += blocks[f]; printf "%.0f\n", s / 2 }')
   if [[ $OS == linux && "$(stat -f -c %T "$1" 2>/dev/null)" == btrfs ]] \
-     && btrfs=$(command -v btrfs || command -v /usr/sbin/btrfs || command -v /sbin/btrfs); then
+     && btrfs=$(btrfs_bin); then
     # Columns: total, exclusive, shared within the set, name
     clones=$("$btrfs" filesystem du -s --raw "$@" 2>/dev/null \
       | awk '$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ { s += $1 - $2 } END { printf "%.0f\n", s / 1024 }')
@@ -2523,9 +2584,10 @@ item_runnable() {
 }
 
 # pnpm decides what to prune and may share blocks with projects: the size of
-# the store is the most it can free, not an estimate.
+# the store is the most it can free, not an estimate. The size of a snapshot
+# doesn't discount compression.
 is_upper_bound() {
-  [[ "$1" == *"pnpm store prune"* ]]
+  [[ "$1" == *"pnpm store prune"* || "$1" == "sudo snapper -c "*" delete "* ]]
 }
 
 # frees_text <bytes> <1 = upper bound>

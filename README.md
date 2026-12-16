@@ -150,7 +150,7 @@ the Homebrew dry-runs)? Run it with `--full`, or press `r` in the menu.
 | *(none)* | Summary of what can be cleaned, followed by the menu |
 | `--full` | Prints the full report, section by section, before the summary |
 | `--top N` | How many items per section in the full report (default: `15`) |
-| `--quick` | Skips the slow scans (projects — `node_modules`, builds, worktrees — and huge files in `$HOME`) |
+| `--quick` | Skips the slow scans (projects: `node_modules`, builds, worktrees; huge files in `$HOME`; the size of Btrfs snapshots) |
 | `--projects DIR` | Scans only project dependencies, build artifacts and linked worktrees under the given directory. Supports `--full`, `--report`, `--top` and `--no-menu`. Use separately from `--quick`. |
 | `--detail` | Breaks down what's inside the dev caches, with a command per subfolder |
 | `--report FILE` | Saves the full report (sections + summary with the commands) as markdown |
@@ -174,7 +174,7 @@ Each section only shows up if it exists on your machine — no Docker installed,
 |---|---|---|
 | **Disk overview** | APFS container + every volume (not just `/`) | `/`, `$HOME` and `/boot` separately; warns when `/boot` goes over 80%; swapfile and the ext4 reserve (with a `tune2fs` tip when the disk is tight) |
 | **Root map** | — | `/` by folder (opening up `/home`, `/var`, `/var/lib` and `/opt`), reconciled with `df`: without root it shows what couldn't be measured (and what Docker reports); with root, it points to deleted files still held open (`lsof +L1`) or, on Btrfs, to snapshots. Btrfs subvolumes (`/home`, `/var/log`...) count as part of the root |
-| **Local snapshots** | Time Machine (`tmutil`) | ZFS / Timeshift / Btrfs |
+| **Local snapshots** | Time Machine (`tmutil`) | ZFS / Timeshift / Btrfs. As root, it measures how much only each snapper snapshot of the root holds and offers the big ones — never the latest or one in use |
 | **Home** | Top N folders, Downloads, Trash | same (honors `xdg-user-dir`) |
 | **User caches** | `~/Library/Caches` | `~/.cache` (`$XDG_CACHE_HOME`) |
 | **App data** | `~/Library/Application Support` | `~/.local/share` |
@@ -198,7 +198,7 @@ Every opportunity gets a label. It's the difference between "frees space" and "f
 |---|---|---|
 | 🟢 **SAFE** | Regenerates on its own. You lose nothing but a download. | DerivedData, npm cache, trash, simulators with no runtime, brew cache |
 | 🟡 **MODERATE** | Can be freed, but costs a re-download or rebuild. | `~/.gradle/caches`, `~/.m2/repository`, `go clean -modcache`, Simulator runtimes |
-| 🔴 **REVIEW** | Manual decision. May have your data inside. | `Application Support`, Xcode Archives, ZFS snapshots, iPhone backups, git worktrees, big stray files |
+| 🔴 **REVIEW** | Manual decision. May have your data inside. | `Application Support`, Xcode Archives, ZFS and Btrfs snapshots, iPhone backups, git worktrees, big stray files |
 
 Some items get refined automatically: a `~/.cache/pip` doesn't become a generic `rm -rf`,
 it becomes `pip cache purge`. iCloud caches (`com.apple.bird`, `CloudDocs`, `cloudd`) are
@@ -227,6 +227,7 @@ The contract is short:
 - **The scan changes nothing.** It only calls `du`, `find`, `df` and the tools'
   official dry-runs (`brew cleanup -n`, `apt-get -s autoremove`, `paccache -d`,
   `docker system df`, `simctl list`, `git --no-optional-locks status`), plus
+  `snapper list` and `btrfs filesystem du` for the snapshots, and
   `--version`, `mise ls` and `pnpm store path` to find out which tools run here.
 - **Nothing runs without your confirmation.** The menu shows the exact command before
   asking; the default answer is *no*. A **REVIEW** item only runs if you type `yes`.
