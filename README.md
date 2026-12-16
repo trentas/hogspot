@@ -233,15 +233,16 @@ The contract is short:
 - **What needs judgment stays with you.** Application Support, iPhone backups
   and any command with a blank (`<id>`, `<project>`) show up
   as *manual*: hogspot shows the instruction and runs nothing.
+- **It discounts what wouldn't come back.** When you choose an item, it measures what the
+  folder shares with other files — hard links and, on Btrfs, clones and snapshots — and takes
+  it off the estimate. APFS clones and Btrfs compression can't be measured this way.
 - **It checks what you really got back.** After cleaning, it waits for the disk to update
-  and compares. If the gain is far below the estimate, it says so and points to the likely
+  and compares. If the gain is below 80% of the estimate, it says so and points to the likely
   cause, such as Btrfs snapshots that still hold the deleted files.
 - **A tool that doesn't run isn't offered.** If `npm`, `pip` or `go` is missing, or is a
   version manager shim with no version behind it, the item shows up as *manual* with the reason.
 - **Project dependencies and builds require a selection.** The bulk SAFE action
   skips both pickers. Restore dependencies with the project's package manager.
-  Hard links shared with other folders or a package store can reduce the disk
-  space recovered.
 - **Folder names stay literal in the project picker.** It passes paths as
   arguments. For cleanup commands interpreted by a shell, the menu checks
   registered paths for double quotes, `$`, backticks and backslashes.
