@@ -77,6 +77,7 @@ class ToolsTest(unittest.TestCase):
 
     def tool(self, name, text):
         path = self.bins / name
+        path.unlink(missing_ok=True)  # it may be a link to the real tool
         path.write_text(text)
         path.chmod(0o755)
 
@@ -232,6 +233,58 @@ echo " 314572800   ${EXCLUSIVE}   104857600  $HOME/.npm"
             self.env["EXCLUSIVE"] = str(exclusive)
             summary, ask = self.menu()
             self.assertIn(f"({text})?", ask(self.number(summary, "~/.npm"), "[y/N] "))
+
+    @unittest.skipUnless(sys.platform == "linux", "Btrfs is only on Linux")
+    def test_btrfs_subvolumes_are_part_of_the_root(self):
+        # /home and the pacman cache are subvolumes of the root; /data is another Btrfs
+        self.tool("find", """#!/bin/bash
+[[ "${*: -1}" == '%D\\t%y\\t%p\\n' ]] || exec REAL "$@"
+case "$1" in
+  /) printf '%s\\td\\t%s\\n' 35 /usr 35 /var 57 /home 70 /data 28 /proc ;;
+  /home) printf '57\\td\\t/home/hog-ana\\n' ;;
+  /var) printf '35\\td\\t/var/hog-cache\\n' ;;
+esac
+""".replace("REAL", shutil.which("find")))
+        self.tool("stat", """#!/bin/bash
+case "$*" in
+  "-f -c %T "*) echo btrfs ;;
+  "-c %d /home") echo 57 ;;
+  "-c %d /"|"-c %d /var") echo 35 ;;
+  *) exec REAL "$@" ;;
+esac
+""".replace("REAL", shutil.which("stat")))
+        self.tool("findmnt", """#!/bin/bash
+case "$*" in
+  "-lno MAJ:MIN,TARGET") printf '%s %s\\n' ' 0:33' / ' 0:33' /home ' 0:33' /var/hog-cache/pkg ' 0:70' /data ' 0:28' /proc ;;
+  *" /data") echo ' 0:70' ;;
+  *" /proc") echo ' 0:28' ;;
+  *) echo ' 0:33' ;;
+esac
+""")
+
+        def du(home_gb):
+            sizes = {"/usr": 10, "/home/hog-ana": home_gb, "/var/hog-cache": 2, "/var/hog-cache/pkg": 3, "/data": 500}
+            self.tool("du", '#!/bin/bash\nfor path do\n  case "$path" in\n' +
+                      "".join(f"    {path}) printf '%d\\t%s\\n' {gb * 1024 ** 2} \"$path\" ;;\n"
+                              for path, gb in sizes.items()) + "  esac\ndone\n")
+
+        # df says 47.7 GB are in use
+        du(40)
+        out = self.scan("--full")
+        for line in ("40.0 GB  /home/hog-ana", "3.0 GB  /var/hog-cache/pkg", "Measured: 55.0 GB of 47.7 GB",
+                     "Btrfs compresses files"):
+            self.assertIn(line, out)
+        self.assertNotIn("/data", out)
+        self.assertNotRegex(out, "no folder accounts for|unaccounted for")
+
+        # What is really missing is blamed on the snapshots first, but only root can tell
+        du(20)
+        as_root = [] if os.geteuid() == 0 else [shutil.which("unshare") or "unshare", "-r"]
+        if as_root and (not shutil.which("unshare") or subprocess.run([*as_root, "true"], capture_output=True).returncode):
+            self.skipTest("needs root or user namespaces")
+        out = subprocess.run([*as_root, SCRIPT, "--no-color", "--quick", "--no-menu"], env=self.env, cwd=self.root,
+                             text=True, capture_output=True, check=True, timeout=60).stdout
+        self.assertIn("12.7 GB in use that no folder accounts for: Btrfs snapshots?", out)
 
     def test_mise_cache_has_its_own_command(self):
         cache = ("Library/Caches" if sys.platform == "darwin" else ".cache") + "/mise"
