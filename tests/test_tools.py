@@ -1,0 +1,223 @@
+"""Cleanup commands whose tool is missing, broken or versioned, or that free less than expected. Run with python3 tests/test_tools.py."""
+import os
+from pathlib import Path
+import pty
+import re
+import select
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+SCRIPT = Path(__file__).resolve().parents[1] / "hogspot.sh"
+PNPM_HOME = "Library/pnpm" if sys.platform == "darwin" else ".local/share/pnpm"
+BROKEN_SHIM = """#!/bin/bash
+echo "mise ERROR No version is set for shim: ${0##*/}. Run mise use -g" >&2
+echo "mise ERROR Version: 2026.12.4" >&2
+exit 1
+"""
+# Each pnpm major has its own store; a prune is logged instead of done.
+MISE = """#!/bin/bash
+if [[ "$1" == ls ]]; then
+  printf 'pnpm  %s\\n' 10.9.0 10.28.1 10.34.6 11.9.0 '12.19.0  ~/.config/mise/config.toml  12'
+  exit
+fi
+[[ "$1" == x && "$3 $4" == "-- pnpm" ]] || exit 2
+version=${2#pnpm@}; shift 4
+case "$version" in 10.*) store=v10 ;; *) store=v11 ;; esac
+case "$*" in
+  "--store-dir "*" store path") echo "$2/$store" ;;
+  "store prune --store-dir "*) echo "$version $4 $PWD" >> "$HOME/pruned" ;;
+  *) exit 2 ;;
+esac
+"""
+# The free space is whatever the test says; free-later only shows up after a wait
+DF = """#!/bin/bash
+fs=""; [[ "$1" != *T* ]] || fs=" btrfs"
+echo "Filesystem${fs:+ Type} 1024-blocks Used Available Capacity Mounted on"
+echo "/dev/disk$fs 100000000 50000000 $(cat "$HOME/free-kb") 50% /"
+"""
+STAT = """#!/bin/bash
+[[ "$1 $2 $3" != "-f -c %T" ]] || { echo btrfs; exit; }
+exec REAL "$@"
+"""
+SLEEP = """#!/bin/bash
+[[ ! -f "$HOME/free-later" ]] || cat "$HOME/free-later" > "$HOME/free-kb"
+"""
+FREE_KB = 20_000_000
+
+
+class ToolsTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.home = self.root / "home"
+        self.home.mkdir()
+        # Only these tools exist, so the result doesn't depend on the machine
+        self.bins = self.root / "bin"
+        self.bins.mkdir()
+        for name in ("awk", "bash", "basename", "cat", "cut", "date", "dirname", "env", "find",
+                     "grep", "head", "id", "ls", "mktemp", "paste", "rm", "sed", "sort",
+                     "swapon", "tail", "tee", "tr", "uname", "wc", "xargs"):
+            executable = shutil.which(name)
+            if executable:
+                (self.bins / name).symlink_to(executable)
+        self.tool("df", DF)
+        self.tool("sleep", SLEEP)
+        self.tool("stat", STAT.replace("REAL", shutil.which("stat")))
+        (self.home / "free-kb").write_text(str(FREE_KB))
+        self.env = {
+            **os.environ, "HOME": str(self.home), "LC_ALL": "C", "SUDO_USER": "", "PATH": str(self.bins),
+            "XDG_CACHE_HOME": str(self.home / ".cache"),
+            "XDG_DATA_HOME": str(self.home / ".local/share"),
+        }
+
+    def tool(self, name, text):
+        path = self.bins / name
+        path.write_text(text)
+        path.chmod(0o755)
+
+    def folders(self, sizes):
+        """Creates folders that a fake du reports with these sizes, in MB (parents add up)."""
+        cases = ""
+        for name in sizes:
+            (self.home / name).mkdir(parents=True)
+        for path in {p for name in sizes for p in [Path(name), *Path(name).parents]} - {Path(".")}:
+            total = sum(mb for name, mb in sizes.items() if Path(name).is_relative_to(path))
+            cases += f'    "$HOME/{path}") kb={total * 1024} ;;\n'
+        self.tool("du", '#!/bin/bash\nfor path do\n  case "$path" in\n' + cases +
+                  "    *) continue ;;\n  esac\n  printf '%d\\t%s\\n' \"$kb\" \"$path\"\ndone\n")
+
+    def scan(self, *args):
+        return subprocess.run([SCRIPT, "--no-color", "--quick", "--no-menu", *args], env=self.env, cwd=self.root,
+                              text=True, capture_output=True, check=True, timeout=60).stdout
+
+    def menu(self):
+        """Opens the menu and returns (summary, ask), where ask(answer, prompt) gives the output up to prompt."""
+        master, slave = pty.openpty()
+        proc = subprocess.Popen([SCRIPT, "--quick", "--no-color"], env=self.env, cwd=self.root,
+                                stdin=slave, stdout=slave, stderr=slave)
+        os.close(slave)
+        self.addCleanup(os.close, master)
+        self.addCleanup(proc.wait, 5)
+        self.addCleanup(proc.kill)
+
+        def ask(answer, prompt="› "):
+            if answer is not None:
+                os.write(master, (answer + "\n").encode())
+            data = b""
+            deadline = time.monotonic() + 30
+            while prompt.encode() not in data:
+                if not select.select([master], [], [], max(0, deadline - time.monotonic()))[0]:
+                    self.fail(f"Waiting for {prompt!r}: {data!r}")
+                data += os.read(master, 65536)
+            return data.decode().replace("\r", "")
+        return ask(None), ask
+
+    def number(self, summary, text):
+        return re.search(r"(\d+)\. .*" + re.escape(text), summary)[1]
+
+    def test_each_pnpm_store_gets_its_version(self):
+        self.folders({f"{PNPM_HOME}/store/v3": 60, f"{PNPM_HOME}/store/v10": 300,
+                      f"{PNPM_HOME}/store/v11": 200, f"{PNPM_HOME}/.tools": 80})
+        self.tool("pnpm", BROKEN_SHIM)
+        self.tool("mise", MISE)
+        base = self.home / PNPM_HOME / "store"
+        for args in ((), ("--detail",)):
+            report = self.scan(*args)
+            self.assertIn(f'↳ cd ~ && mise x pnpm@10.34.6 -- pnpm store prune --store-dir "{base}"', report)
+            self.assertIn(f'↳ cd ~ && mise x pnpm@12.19.0 -- pnpm store prune --store-dir "{base}"', report)
+            self.assertIn("no pnpm that runs here uses store v3", report)
+            self.assertRegex(report, r"MODERATE .*\(560\.0 MB in total\)")
+        self.assertFalse((self.home / "pruned").exists())
+
+        summary, ask = self.menu()
+        self.assertRegex(summary, r"300\.0 MB  pnpm store: \S+/v10  \(at most\)")
+        self.assertRegex(summary, r"60\.0 MB  pnpm store: \S+/v3  \(manual\)")
+        self.assertIn("Nothing here for hogspot to run", ask(self.number(summary, "store/v3")))
+        details = ask(self.number(summary, "store/v10"), "[y/N] ")
+        self.assertIn("Run 1 command(s) (frees up to 300.0 MB)?", details)
+        result = ask("y")
+        self.assertIn("✓ pnpm store", result)
+        self.assertNotIn("Expected", result)   # "up to" promises nothing
+        self.assertEqual(f"10.34.6 {base} {self.home}\n", (self.home / "pruned").read_text())
+
+    def test_pnpm_on_the_path_comes_first(self):
+        self.folders({f"{PNPM_HOME}/store/v11": 200})
+        self.tool("pnpm", '#!/bin/bash\n[[ "$3 $4" == "store path" ]] && echo "$2/v11"\n')
+        self.tool("mise", MISE)
+        self.assertIn("↳ cd ~ && pnpm store prune --store-dir", self.scan())
+
+    def test_tool_that_does_not_run_is_manual(self):
+        self.folders({".npm": 300, ".bun/install/cache": 200, "go/pkg/mod": 100})
+        self.tool("npm", BROKEN_SHIM)
+        self.tool("go", '#!/bin/bash\n[[ "$1" == version ]] || echo "$*" >> "$HOME/go-ran"\n')
+        report = self.scan()
+        self.assertIn("↳ # npm is on the PATH but doesn't run (mise ERROR No version is set for shim: npm. "
+                      "Run mise use -g). When it works, run: npm cache clean --force", report)
+        self.assertIn("↳ # bun is not on the PATH. When it works, run: bun pm cache rm", report)
+        self.assertIn("↳ go clean -modcache", report)
+
+        summary, ask = self.menu()
+        self.assertRegex(summary, r"Dev cache: ~/\.npm  \(manual\)")
+        self.assertIn("No pending SAFE item", ask("a"))
+        self.assertIn("how:      npm is on the PATH but doesn't run", ask(self.number(summary, "~/.npm")))
+        self.assertIn("(frees ~100.0 MB)?", ask(self.number(summary, "~/go/pkg/mod"), "[y/N] "))
+        ask("y")
+        self.assertEqual("clean -modcache\n", (self.home / "go-ran").read_text())
+
+    def clean_npm(self, npm):
+        self.folders({".npm": 300})
+        self.tool("npm", npm)
+        summary, ask = self.menu()
+        self.assertIn("(frees ~300.0 MB)?", ask(self.number(summary, "~/.npm"), "[y/N] "))
+        result = ask("y")
+        self.assertIn("✓ Dev cache: ~/.npm", result)
+        return result
+
+    def test_space_that_comes_back_late(self):
+        later = FREE_KB + 300 * 1024
+        result = self.clean_npm(f'#!/bin/bash\n[[ "$1" != cache ]] || echo {later} > "$HOME/free-later"\n')
+        self.assertIn("Waiting for the disk", result)
+        self.assertIn("(+300.0 MB)", result)
+        self.assertNotIn("Expected", result)
+
+    def test_space_that_does_not_come_back(self):
+        result = self.clean_npm("#!/bin/bash\n")
+        self.assertIn("(no change)", result)
+        self.assertIn("⚠ Expected ~300.0 MB, but the disk gained nothing.", result)
+        if sys.platform == "linux":
+            self.assertIn("Snapshots (btrfs) may still hold it", result)
+            self.assertIn("To see them: sudo btrfs subvolume list -s /", result)
+        else:
+            self.assertIn("shared with other folders", result)
+
+    @unittest.skipUnless(sys.platform == "linux", "pacman only exists on Linux")
+    def test_pacman_cache_counts_what_paccache_frees(self):
+        self.folders({"pkg": 3072})
+        self.tool("pacman", "#!/bin/bash\n")
+        self.tool("pacman-conf", '#!/bin/bash\n[[ "$1" != CacheDir ]] || echo "$HOME/pkg/"\n')
+        report = self.scan()
+        self.assertIn("↳ sudo pacman -Scc", report)
+        self.assertNotIn("paccache", report)
+
+        self.tool("paccache", '#!/bin/bash\necho "==> no candidate packages found for pruning"\n')
+        report = self.scan()
+        self.assertRegex(report, r"3\.0 GB  pacman cache: latest version of each package\n +↳ sudo paccache -rk0")
+        self.assertNotIn("old package versions", report)
+
+        self.tool("paccache", """#!/bin/bash
+[[ "$1" == -dk1 ]] || exit 1
+echo; echo "==> finished dry run: 5 candidates (disk space saved: 1.25 GiB)"
+""")
+        report = self.scan()
+        self.assertRegex(report, r"SAFE .*\(1\.2 GB in total\)")
+        self.assertRegex(report, r"1\.2 GB  pacman cache: old package versions\n +↳ sudo paccache -rk1")
+        self.assertRegex(report, r"1\.8 GB  pacman cache: latest version of each package")
+
+
+if __name__ == "__main__":
+    unittest.main()
