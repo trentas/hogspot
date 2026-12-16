@@ -96,6 +96,14 @@ class ToolsTest(unittest.TestCase):
         return subprocess.run([SCRIPT, "--no-color", "--quick", "--no-menu", *args], env=self.env, cwd=self.root,
                               text=True, capture_output=True, check=True, timeout=60).stdout
 
+    def scan_as_root(self, *args):
+        """The same scan as root, real or of a user namespace, where it can't touch more than the user."""
+        as_root = [] if os.geteuid() == 0 else [shutil.which("unshare") or "unshare", "-r"]
+        if as_root and (not shutil.which("unshare") or subprocess.run([*as_root, "true"], capture_output=True).returncode):
+            self.skipTest("needs root or user namespaces")
+        return subprocess.run([*as_root, SCRIPT, "--no-color", "--no-menu", *args], env=self.env, cwd=self.root,
+                              text=True, capture_output=True, check=True, timeout=60).stdout
+
     def menu(self):
         """Opens the menu and returns (summary, ask), where ask(answer, prompt) gives the output up to prompt."""
         master, slave = pty.openpty()
@@ -279,12 +287,53 @@ esac
 
         # What is really missing is blamed on the snapshots first, but only root can tell
         du(20)
-        as_root = [] if os.geteuid() == 0 else [shutil.which("unshare") or "unshare", "-r"]
-        if as_root and (not shutil.which("unshare") or subprocess.run([*as_root, "true"], capture_output=True).returncode):
-            self.skipTest("needs root or user namespaces")
-        out = subprocess.run([*as_root, SCRIPT, "--no-color", "--quick", "--no-menu"], env=self.env, cwd=self.root,
-                             text=True, capture_output=True, check=True, timeout=60).stdout
-        self.assertIn("12.7 GB in use that no folder accounts for: Btrfs snapshots?", out)
+        self.assertIn("12.7 GB in use that no folder accounts for: Btrfs snapshots?", self.scan_as_root("--quick"))
+
+    @unittest.skipUnless(sys.platform == "linux", "Btrfs only exists on Linux")
+    def test_btrfs_snapshots_are_measured_and_offered(self):
+        self.folders({".npm": 60})
+        self.tool("btrfs", """#!/bin/bash
+[[ "$1 $2 $3 $4" == "filesystem du -s --raw" ]] || exit 1
+echo "     Total   Exclusive  Set shared  Filename"
+for row in "1 7000" "2 600" "3 900" "4 800" "5 1" "6 700"; do
+  echo " 9999999999 $((${row#* } * 1048576)) 5 /.snapshots/${row% *}/snapshot"
+done
+""")
+        snapper = """#!/bin/bash
+case "$*" in
+  *" list-configs "*) printf '%s\\n' 'subvolume|config' '/home|home' '/|root' ;;
+  *" -c root list "*)
+    echo 'number|default|active|date|description'
+    echo '0|no|no||current'
+    echo '1|no|no|2026-12-11 21:59:48|"4.6.0 | ""x"" `id` $(id)"'
+    echo '2|no|yes|2026-12-12 10:00:00|booted'
+    echo '3|yes|no|2026-12-13 10:00:00|next boot'
+    echo '4|no||2026-12-14 10:00:00|unclear'
+    echo '5|no|no|2026-12-15 10:00:00|tiny'
+    echo '6|no|no|2026-12-16 10:00:00|newest' ;;
+  *) exit 1 ;;
+esac
+"""
+        self.tool("snapper", snapper)
+        out = self.scan_as_root("--full")
+        self.assertRegex(out, r"6\.8 GB +1  2026-12-11 21:59  4\.6\.0 \| x `id` \$\(id\)\n")
+        self.assertRegex(out, r"600\.0 MB +2  2026-12-12 10:00  booted  \(in use\)")
+        self.assertRegex(out, r"900\.0 MB +3  .*\(in use\)")
+        self.assertRegex(out, r"700\.0 MB +6  .*\(the latest: your way back, not offered\)")
+        # Only the one that snapper says is free to go, is big enough and isn't the latest
+        self.assertEqual(re.findall(r"↳ (sudo snapper .*? --sync \d+)", out), ["sudo snapper -c root delete --sync 1"])
+        self.assertRegex(out, r"REVIEW .*\(6\.8 GB in total\)\n.* Btrfs snapshot 1 .*\(at most\)")
+
+        # Nothing is offered without a clear answer from snapper, but the sizes still show
+        for broken in (snapper.replace("'/|root'", "'/|a;b'"), "#!/bin/bash\nexit 1\n"):
+            self.tool("snapper", broken)
+            out = self.scan_as_root("--full")
+            self.assertRegex(out, r"6\.8 GB +1 ")
+            self.assertNotIn("delete --sync", out)
+
+        # Without root, or in a hurry, it doesn't try
+        self.tool("snapper", snapper)
+        self.assertNotIn("Btrfs snapshot 1", self.scan_as_root("--quick"))
 
     def test_mise_cache_has_its_own_command(self):
         cache = ("Library/Caches" if sys.platform == "darwin" else ".cache") + "/mise"
