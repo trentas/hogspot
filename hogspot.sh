@@ -334,6 +334,7 @@ refine_known_cache() {
     uv)             printf 'SAFE\t%s\n'     "uv cache clean" ;;
     yarn)           printf 'SAFE\t%s\n'     "yarn cache clean" ;;
     go-build)       printf 'SAFE\t%s\n'     "go clean -cache" ;;
+    mise)           printf 'SAFE\t%s\n'     "mise cache clear  # installed tools stay; mise downloads the rest again when needed" ;;
     ms-playwright)  printf 'SAFE\t%s\n'     "npx playwright uninstall --all" ;;
     Homebrew)       printf 'SAFE\t%s\n'     "brew cleanup -s --prune=all" ;;
     tracker3)
@@ -2169,7 +2170,7 @@ fi
 
 # Summary items in the order they appear (the number in the menu is index + 1).
 # Grouped by risk — SAFE, MODERATE, REVIEW, TWEAK — and by size.
-IT_BYTES=() IT_RISK=() IT_PATH=() IT_DESC=() IT_CMD=() IT_DONE=()
+IT_BYTES=() IT_RISK=() IT_PATH=() IT_DESC=() IT_CMD=() IT_DONE=() IT_SHARED=()
 SUM_SAFE=0 SUM_MODERATE=0 SUM_REVIEW=0
 SMALL_STATS=""   # "risk<TAB>count<TAB>bytes" of the items below MIN_SUMMARY_BYTES
 
@@ -2241,7 +2242,7 @@ build_items() {
   while IFS=$'\037' read -r g bytes risk path desc cmd; do
     [[ -n "$risk" ]] || continue
     IT_BYTES+=("$bytes"); IT_RISK+=("$risk"); IT_PATH+=("$path")
-    IT_DESC+=("$desc"); IT_CMD+=("$cmd"); IT_DONE+=(0)
+    IT_DESC+=("$desc"); IT_CMD+=("$cmd"); IT_DONE+=(0); IT_SHARED+=(0)
   done < <(awk -F'\t' -v OFS=$'\037' -v min="$MIN_SUMMARY_BYTES" -v deps="$NODE_MODULES_ACTION" -v builds="$BUILDS_ACTION" '
       $2 != "TWEAK" && $5 != deps && $5 != builds && $1 < min { next }
       { g = ($2 == "SAFE") ? 1 : ($2 == "MODERATE") ? 2 : ($2 == "REVIEW") ? 3 : 4
@@ -2335,6 +2336,38 @@ free_delta() {
   printf '  %sFree now (%s): %s (%s)%s\n' "$C_BOLD" "$1" "$(human_bytes "$((after * 1024))")" "$change" "$C_RESET"
 }
 
+# shared_kb <folder>... — how much of these folders may stay on disk after they
+# are deleted, because something else uses the same data: hard links and, on
+# Btrfs, clones and snapshots (mise and pnpm install from their cache this way).
+# APFS clones can't be measured, nor Btrfs compression without root.
+shared_kb() {
+  local links clones=0 btrfs
+  # "file links blocks": it stays when it has more links than the ones in here
+  links=$(
+    if [[ $OS == macos ]]; then find "$@" -type f -links +1 -exec stat -f '%d:%i %l %b' {} + 2>/dev/null
+    else find "$@" -type f -links +1 -printf '%D:%i %n %b\n' 2>/dev/null; fi \
+      | awk '{ here[$1]++; links[$1] = $2; blocks[$1] = $3 }
+             END { for (f in here) if (links[f] > here[f]) s += blocks[f]; printf "%.0f\n", s / 2 }')
+  if [[ $OS == linux && "$(stat -f -c %T "$1" 2>/dev/null)" == btrfs ]] \
+     && btrfs=$(command -v btrfs || command -v /usr/sbin/btrfs || command -v /sbin/btrfs); then
+    # Columns: total, exclusive, shared within the set, name
+    clones=$("$btrfs" filesystem du -s --raw "$@" 2>/dev/null \
+      | awk '$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ { s += $1 - $2 } END { printf "%.0f\n", s / 1024 }')
+  fi
+  echo $(( ${links:-0} + ${clones:-0} ))
+}
+
+# Measures the shared part of an item the user chose (too slow for the whole scan)
+measure_shared() {
+  local i="$1" path="${IT_PATH[$1]}" kb
+  IT_SHARED[i]=0
+  [[ ${IT_BYTES[i]} -gt 0 && "${IT_RISK[i]}" != TWEAK && "$path" != *'*'* && -d "$path" ]] || return 0
+  is_upper_bound "${IT_CMD[i]}" && return 0
+  kb=$(run_spun "checking what $(tilde "$path") shares with other files..." shared_kb "$path")
+  [[ "${kb:-0}" =~ ^[0-9]+$ && ${kb:-0} -ge $MIN_LIST_KB ]] || return 0
+  IT_SHARED[i]=$((kb * 1024 < IT_BYTES[i] ? kb * 1024 : IT_BYTES[i]))
+}
+
 # What may be holding the space of files that were already deleted
 space_held_hint() {
   local fs="" list=""
@@ -2358,6 +2391,8 @@ space_held_hint() {
     note "    Snapshots ($fs) may still hold it: the space only comes back when they go too."
     note "    To see them: $list"
     note "    They are your restore points: delete only the ones you won't go back to."
+    [[ "$(findmnt -no OPTIONS -T "$1" 2>/dev/null)" == *compress* ]] && \
+      note "    This disk also compresses files: a folder looks bigger than the space it takes."
   else
     note "    Part of it may be shared with other folders, on another disk or open in a program,"
     note "    or the command found less to delete than the size of the folder suggests."
@@ -2390,7 +2425,7 @@ report_gain() {
   for ((i = 0; i < ${#disks[@]}; i += 3)); do
     free_delta "${disks[i]}" "${disks[i+1]}" "${disks[i+2]}"
   done
-  if [[ $expected -ge $MIN_SUMMARY_BYTES && $gain -lt $((expected / 2)) ]]; then
+  if [[ $expected -ge $MIN_SUMMARY_BYTES && $gain -lt $((expected * 8 / 10)) ]]; then
     printf '  %s⚠ Expected ~%s, but the disk gained %s.%s\n' "$C_YELLOW" "$(human_bytes "$expected")" \
       "$(if [[ $gain -gt 0 ]]; then echo "only $(human_bytes "$gain")"; else echo nothing; fi)" "$C_RESET"
     space_held_hint "${disks[2]}"
@@ -2449,7 +2484,8 @@ is_upper_bound() {
 
 # frees_text <bytes> <1 = upper bound>
 frees_text() {
-  if [[ $2 -eq 1 ]]; then printf 'frees up to %s' "$(human_bytes "$1")"
+  if [[ $1 -le 0 ]]; then printf 'frees almost nothing'
+  elif [[ $2 -eq 1 ]]; then printf 'frees up to %s' "$(human_bytes "$1")"
   else printf 'frees ~%s' "$(human_bytes "$1")"; fi
 }
 
@@ -2627,6 +2663,8 @@ show_item() {
     "$C_BOLD" "$(risk_color "${IT_RISK[$i]}")" "$(risk_title "${IT_RISK[$i]}")" "$C_RESET" "$size"
   printf '     %s%s%s\n' "$C_DIM" "$(risk_meaning "${IT_RISK[$i]}")" "$C_RESET"
   [[ -n "$path" ]] && printf '     where:    %s\n' "$(tilde "$path")"
+  [[ ${IT_SHARED[$i]} -gt 0 ]] && \
+    printf '     shared:   %s is also used by other files and may stay on disk\n' "$(human_bytes "${IT_SHARED[$i]}")"
   if item_runnable "$i"; then
     printf '     command:  %s%s%s\n' "$C_BOLD" "$code" "$C_RESET"
     [[ -n "$note" ]] && printf '     note:     %s\n' "$note"
@@ -2667,7 +2705,7 @@ run_items() {
     rc=$?
     if [[ $rc -eq 0 ]]; then
       # Tweaks free space later, and an upper bound promises nothing
-      [[ "${IT_RISK[i]}" == TWEAK ]] || is_upper_bound "${IT_CMD[i]}" || expected=$((expected + IT_BYTES[i]))
+      [[ "${IT_RISK[i]}" == TWEAK ]] || is_upper_bound "${IT_CMD[i]}" || expected=$((expected + IT_BYTES[i] - IT_SHARED[i]))
       set_item_bytes "$i" 0
       IT_DONE[i]=1
       printf '  %s✓ %s%s\n' "$C_GREEN" "${IT_DESC[$i]}" "$C_RESET"
@@ -2809,7 +2847,7 @@ refresh_project_items() {
 select_project_folders() {
   local item="$1" action="${IT_CMD[$1]}" file="$NODE_MODULES_FILE" title="Project node_modules"
   local paths=() kb path modified line sel i chosen="" available=0 size="size unavailable"
-  local parent device devices=" " disks=() expected=0
+  local parent device devices=" " disks=() expected=0 chosen_paths=() shared
   if [[ "$action" == "$BUILDS_ACTION" ]]; then file="$BUILDS_FILE"; title="Build artifacts"; fi
   out ""
   printf '  %s%s%s\n' "$C_BOLD" "$title" "$C_RESET"
@@ -2841,13 +2879,21 @@ select_project_folders() {
   for i in $sel; do
     path=${paths[i]}
     chosen+="$path"$'\n'
+    chosen_paths+=("$path")
     printf '    rm -rf -- %q\n' "$path"
   done
   if kb=$(printf '%s' "$chosen" | group_size_kb); then
     expected=$((kb * 1024))
     size="$(human_bytes "$expected") total"
   fi
-  note "  Files shared with other folders may stay on disk."
+  shared=$(run_spun "checking what they share with other files..." shared_kb "${chosen_paths[@]}")
+  if [[ "${shared:-0}" =~ ^[0-9]+$ && ${shared:-0} -ge $MIN_LIST_KB ]]; then
+    shared=$((shared * 1024 < expected ? shared * 1024 : expected))
+    expected=$((expected - shared))
+    note "  $(human_bytes "$shared") is also used by other files and may stay on disk."
+  else
+    note "  Files shared with other folders may stay on disk."
+  fi
   confirm "Remove the selected folders ($size)?" || { note "  Nothing was removed."; return 0; }
   for i in $sel; do
     path=${paths[i]}
@@ -2872,7 +2918,7 @@ select_project_folders() {
 
 # Shows the details of the chosen items and offers to run the ones that have a command
 select_items() {
-  local sel i count run=() bytes=0 review=0 upper=0 prompt
+  local sel i count run=() bytes=0 sized=0 review=0 upper=0 prompt
   if ! sel=$(parse_selection "$1" "${#IT_DESC[@]}") || [[ -z "$sel" ]]; then
     printf '  %sNot a valid choice: "%s". Use numbers from the list (1 to %d), like 2 or 1 3 5-7.%s\n' \
       "$C_YELLOW" "$1" "${#IT_DESC[@]}" "$C_RESET"
@@ -2888,11 +2934,13 @@ select_items() {
   [[ $count -gt 0 ]] || return 0
   for i in $sel; do
     is_project_action "${IT_CMD[i]}" && continue
+    [[ ${IT_DONE[i]} -eq 0 ]] && item_runnable "$i" && measure_shared "$i"
     show_item "$i" "$([[ $count -le 3 ]] && echo 1 || echo 0)"
     [[ ${IT_DONE[$i]} -eq 1 ]] && { note "     (already run in this session)"; continue; }
     item_runnable "$i" || continue
     run+=("$i")
-    bytes=$((bytes + IT_BYTES[i]))
+    [[ ${IT_BYTES[i]} -gt 0 ]] && sized=1
+    bytes=$((bytes + IT_BYTES[i] - IT_SHARED[i]))
     [[ "${IT_RISK[$i]}" == REVIEW ]] && review=1
     is_upper_bound "${IT_CMD[i]}" && upper=1
   done
@@ -2902,7 +2950,7 @@ select_items() {
     return 0
   fi
   prompt="Run ${#run[@]} command(s)"
-  [[ $bytes -gt 0 ]] && prompt+=" ($(frees_text "$bytes" "$upper"))"
+  [[ $sized -eq 1 ]] && prompt+=" ($(frees_text "$bytes" "$upper"))"
   if [[ $review -eq 1 ]]; then
     confirm "${C_RED}${prompt}? Includes a REVIEW item: what it deletes won't come back.${C_RESET}" "yes" || { note "  Nothing was run."; return 0; }
   else
@@ -2919,9 +2967,12 @@ run_all_safe() {
     [[ "${IT_RISK[$i]}" == SAFE && ${IT_DONE[$i]} -eq 0 ]] || continue
     item_runnable "$i" || continue
     run+=("$i")
-    bytes=$((bytes + IT_BYTES[i]))
+    measure_shared "$i"
+    bytes=$((bytes + IT_BYTES[i] - IT_SHARED[i]))
     is_upper_bound "${IT_CMD[i]}" && upper=1
-    printf '   %s%3d.%s %9s  %s\n' "$C_BOLD" $((i + 1)) "$C_RESET" "$(human_bytes "${IT_BYTES[$i]}")" "${IT_DESC[$i]}"
+    printf '   %s%3d.%s %9s  %s' "$C_BOLD" $((i + 1)) "$C_RESET" "$(human_bytes "${IT_BYTES[$i]}")" "${IT_DESC[$i]}"
+    [[ ${IT_SHARED[i]} -gt 0 ]] && printf '  %s(%s shared)%s' "$C_DIM" "$(human_bytes "${IT_SHARED[i]}")" "$C_RESET"
+    printf '\n'
     printf '                 %s$ %s%s\n' "$C_DIM" "$(cmd_code "${IT_CMD[$i]}")" "$C_RESET"
   done
   if [[ -z "${run[0]:-}" ]]; then

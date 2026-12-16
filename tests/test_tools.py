@@ -195,6 +195,54 @@ class ToolsTest(unittest.TestCase):
         else:
             self.assertIn("shared with other folders", result)
 
+    def test_part_of_the_space_comes_back(self):
+        later = FREE_KB + 200 * 1024
+        result = self.clean_npm(f'#!/bin/bash\n[[ "$1" != cache ]] || echo {later} > "$HOME/free-later"\n')
+        self.assertIn("⚠ Expected ~300.0 MB, but the disk gained only 200.0 MB.", result)
+
+    def test_hard_links_to_other_folders_are_discounted(self):
+        self.folders({".npm": 300})
+        self.tool("npm", f'#!/bin/bash\n[[ "$1" != cache ]] || echo {FREE_KB + 236 * 1024} > "$HOME/free-later"\n')
+        cache, installed = self.home / ".npm", self.home / "installed"
+        installed.mkdir()
+        (cache / "used").write_bytes(os.urandom(64 << 20))
+        os.link(cache / "used", installed / "used")
+        (cache / "only here").write_bytes(os.urandom(32 << 20))
+        os.link(cache / "only here", cache / "twice")
+        summary, ask = self.menu()
+        details = ask(self.number(summary, "~/.npm"), "[y/N] ")
+        self.assertIn("shared:   64.0 MB is also used by other files", details)
+        self.assertIn("(frees ~236.0 MB)?", details)
+        ask("n")
+        self.assertIn("300.0 MB  Dev cache: ~/.npm  (64.0 MB shared)", ask("a", "[y/N] "))
+        result = ask("y")
+        self.assertIn("(+236.0 MB)", result)
+        self.assertNotIn("Expected", result)
+
+    @unittest.skipUnless(sys.platform == "linux", "Btrfs only exists on Linux")
+    def test_btrfs_clones_are_discounted(self):
+        self.folders({".npm": 300})
+        self.tool("npm", "#!/bin/bash\n")
+        self.tool("btrfs", """#!/bin/bash
+[[ "$*" == "filesystem du -s --raw $HOME/.npm" ]] || exit 1
+echo "     Total   Exclusive  Set shared  Filename"
+echo " 314572800   ${EXCLUSIVE}   104857600  $HOME/.npm"
+""")
+        for exclusive, text in ((209715200, "frees ~200.0 MB"), (0, "frees almost nothing")):
+            self.env["EXCLUSIVE"] = str(exclusive)
+            summary, ask = self.menu()
+            self.assertIn(f"({text})?", ask(self.number(summary, "~/.npm"), "[y/N] "))
+
+    def test_mise_cache_has_its_own_command(self):
+        cache = ("Library/Caches" if sys.platform == "darwin" else ".cache") + "/mise"
+        self.folders({cache: 300})
+        (self.home / cache / "python/pyenv/.git").mkdir(parents=True)
+        self.tool("mise", MISE)
+        report = self.scan()
+        self.assertRegex(report, r"SAFE .*\(300\.0 MB in total\)")
+        self.assertIn("↳ mise cache clear  #", report)
+        self.assertNotIn("git repo(s)", report)
+
     @unittest.skipUnless(sys.platform == "linux", "pacman only exists on Linux")
     def test_pacman_cache_counts_what_paccache_frees(self):
         self.folders({"pkg": 3072})
