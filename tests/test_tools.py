@@ -161,7 +161,7 @@ class ToolsTest(unittest.TestCase):
         self.assertIn("↳ cd ~ && pnpm store prune --store-dir", self.scan())
 
     def test_tool_that_does_not_run_is_manual(self):
-        self.folders({".npm": 300, ".bun/install/cache": 200, "go/pkg/mod": 100})
+        self.folders({".npm/_cacache": 300, ".bun/install/cache": 200, "go/pkg/mod": 100})
         self.tool("npm", BROKEN_SHIM)
         self.tool("go", '#!/bin/bash\n[[ "$1" == version ]] || echo "$*" >> "$HOME/go-ran"\n')
         report = self.scan()
@@ -171,21 +171,43 @@ class ToolsTest(unittest.TestCase):
         self.assertIn("↳ go clean -modcache", report)
 
         summary, ask = self.menu()
-        self.assertRegex(summary, r"Dev cache: ~/\.npm  \(manual\)")
+        self.assertRegex(summary, r"Dev cache: ~/\.npm/_cacache  \(manual\)")
         self.assertIn("No pending SAFE item", ask("a"))
-        self.assertIn("how:      npm is on the PATH but doesn't run", ask(self.number(summary, "~/.npm")))
+        self.assertIn("how:      npm is on the PATH but doesn't run", ask(self.number(summary, "~/.npm/_cacache")))
         self.assertIn("(frees ~100.0 MB)?", ask(self.number(summary, "~/go/pkg/mod"), "[y/N] "))
         ask("y")
         self.assertEqual("clean -modcache\n", (self.home / "go-ran").read_text())
 
     def clean_npm(self, npm):
-        self.folders({".npm": 300})
+        self.folders({".npm/_cacache": 300})
         self.tool("npm", npm)
         summary, ask = self.menu()
-        self.assertIn("(frees ~300.0 MB)?", ask(self.number(summary, "~/.npm"), "[y/N] "))
+        self.assertIn("(frees ~300.0 MB)?", ask(self.number(summary, "~/.npm/_cacache"), "[y/N] "))
         result = ask("y")
-        self.assertIn("✓ Dev cache: ~/.npm", result)
+        self.assertIn("✓ Dev cache: ~/.npm/_cacache", result)
         return result
+
+    def test_npx_packages_have_their_own_command(self):
+        self.folders({".npm/_cacache": 100, ".npm/_npx": 300})
+        self.tool("npm", '#!/bin/bash\n[[ "$1" != cache ]] || echo "$*" >> "$HOME/npm-ran"\n')
+        for args in ((), ("--detail",)):
+            report = self.scan(*args)
+            self.assertRegex(report, r"100\.0 MB  Dev cache: ~/\.npm/_cacache\n +↳ npm cache clean --force")
+            self.assertRegex(report, r'300\.0 MB  Dev cache: ~/\.npm/_npx\n +↳ rm -rf "\S+/\.npm/_npx"')
+            self.assertRegex(report, r"SAFE .*\(400\.0 MB in total\)")
+
+        summary, ask = self.menu()
+        self.assertIn("(frees ~300.0 MB)?", ask(self.number(summary, "~/.npm/_npx"), "[y/N] "))
+        self.assertIn("✓ Dev cache: ~/.npm/_npx", ask("y"))
+        self.assertFalse((self.home / ".npm/_npx").exists())
+        self.assertTrue((self.home / ".npm/_cacache").exists())
+        self.assertFalse((self.home / "npm-ran").exists())
+
+    def test_gradle_counts_only_what_the_command_deletes(self):
+        self.folders({".gradle/caches": 300, ".gradle/wrapper/dists": 200})
+        summary, ask = self.menu()
+        self.assertRegex(summary, r"200\.0 MB  Dev cache: ~/\.gradle/wrapper/dists  \(manual\)")
+        self.assertIn("(frees ~300.0 MB)?", ask(self.number(summary, "~/.gradle/caches"), "[y/N] "))
 
     def test_space_that_comes_back_late(self):
         later = FREE_KB + 300 * 1024
@@ -210,37 +232,37 @@ class ToolsTest(unittest.TestCase):
         self.assertIn("⚠ Expected ~300.0 MB, but the disk gained only 200.0 MB.", result)
 
     def test_hard_links_to_other_folders_are_discounted(self):
-        self.folders({".npm": 300})
+        self.folders({".npm/_cacache": 300})
         self.tool("npm", f'#!/bin/bash\n[[ "$1" != cache ]] || echo {FREE_KB + 236 * 1024} > "$HOME/free-later"\n')
-        cache, installed = self.home / ".npm", self.home / "installed"
+        cache, installed = self.home / ".npm/_cacache", self.home / "installed"
         installed.mkdir()
         (cache / "used").write_bytes(os.urandom(64 << 20))
         os.link(cache / "used", installed / "used")
         (cache / "only here").write_bytes(os.urandom(32 << 20))
         os.link(cache / "only here", cache / "twice")
         summary, ask = self.menu()
-        details = ask(self.number(summary, "~/.npm"), "[y/N] ")
+        details = ask(self.number(summary, "~/.npm/_cacache"), "[y/N] ")
         self.assertIn("shared:   64.0 MB is also used by other files", details)
         self.assertIn("(frees ~236.0 MB)?", details)
         ask("n")
-        self.assertIn("300.0 MB  Dev cache: ~/.npm  (64.0 MB shared)", ask("a", "[y/N] "))
+        self.assertIn("300.0 MB  Dev cache: ~/.npm/_cacache  (64.0 MB shared)", ask("a", "[y/N] "))
         result = ask("y")
         self.assertIn("(+236.0 MB)", result)
         self.assertNotIn("Expected", result)
 
     @unittest.skipUnless(sys.platform == "linux", "Btrfs only exists on Linux")
     def test_btrfs_clones_are_discounted(self):
-        self.folders({".npm": 300})
+        self.folders({".npm/_cacache": 300})
         self.tool("npm", "#!/bin/bash\n")
         self.tool("btrfs", """#!/bin/bash
-[[ "$*" == "filesystem du -s --raw $HOME/.npm" ]] || exit 1
+[[ "$*" == "filesystem du -s --raw $HOME/.npm/_cacache" ]] || exit 1
 echo "     Total   Exclusive  Set shared  Filename"
-echo " 314572800   ${EXCLUSIVE}   104857600  $HOME/.npm"
+echo " 314572800   ${EXCLUSIVE}   104857600  $HOME/.npm/_cacache"
 """)
         for exclusive, text in ((209715200, "frees ~200.0 MB"), (0, "frees almost nothing")):
             self.env["EXCLUSIVE"] = str(exclusive)
             summary, ask = self.menu()
-            self.assertIn(f"({text})?", ask(self.number(summary, "~/.npm"), "[y/N] "))
+            self.assertIn(f"({text})?", ask(self.number(summary, "~/.npm/_cacache"), "[y/N] "))
 
     @unittest.skipUnless(sys.platform == "linux", "Btrfs is only on Linux")
     def test_btrfs_subvolumes_are_part_of_the_root(self):
@@ -291,7 +313,7 @@ esac
 
     @unittest.skipUnless(sys.platform == "linux", "Btrfs only exists on Linux")
     def test_btrfs_snapshots_are_measured_and_offered(self):
-        self.folders({".npm": 60})
+        self.folders({".npm/_cacache": 60})
         self.tool("btrfs", """#!/bin/bash
 [[ "$1 $2 $3 $4" == "filesystem du -s --raw" ]] || exit 1
 echo "     Total   Exclusive  Set shared  Filename"

@@ -184,7 +184,7 @@ Each section only shows up if it exists on your machine — no Docker installed,
 | **Browsers** | Chrome: HTTP cache, PWAs, `component_crx_cache` | Chrome, Chromium, Brave, Edge, Vivaldi, Firefox (incl. snap and Flatpak) |
 | **Homebrew** | Conservative **and** aggressive dry-runs, with the real gain of each; Cellar size and orphaned dependencies | same, if installed |
 | **Containers** | Docker, OrbStack, Colima, Lima | Docker (incl. `/var/lib/containerd`), Podman |
-| **Dev caches** | `.npm`, each pnpm store (with the pnpm version that prunes it, found through `mise` if needed), `.yarn`, `.gradle`, `.m2`, `.cargo`, `.rustup`, `.nvm`, `.bun`, `go/pkg/mod`, `.cocoapods`, `.minikube`, `.vagrant.d`, Claude Code (old versions and transcripts)… | same + `.conda`, `.nv`, pipenv virtualenvs, `pip --user` packages |
+| **Dev caches** | `.npm` (npm cache and npx packages apart: `npm cache clean` leaves the second), each pnpm store (with the pnpm version that prunes it, found through `mise` if needed), `.yarn`, `.gradle`, `.m2`, `.cargo`, `.rustup`, `.nvm`, `.bun`, `go/pkg/mod`, `.cocoapods`, `.minikube`, `.vagrant.d`, Claude Code (old versions and transcripts)… | same + `.conda`, `.nv`, pipenv virtualenvs, `pip --user` packages |
 | **Projects** | Selective cleanup of `node_modules`, `.next`, `.nuxt`, `.svelte-kit`, `.turbo`, `.parcel-cache` and Rust/Maven `target/`. Git activity, dependency restore commands and linked worktrees | same |
 | **Strays** | Single files > 1 GB | same |
 
