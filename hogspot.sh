@@ -717,20 +717,12 @@ pnpm_stores() {
 
 # Internal breakdown of known dev caches (--detail mode).
 # Registers opportunities per subfolder — more precise than the whole dir
-# (e.g. inside ~/.npm, _cacache is SAFE; inside ~/.cargo, the
-# registry is MODERATE but bin/ holds installed binaries).
+# (e.g. inside ~/.cargo, the registry is MODERATE but bin/ holds
+# installed binaries).
 # Returns 1 when it doesn't know the dir → the caller registers the generic one.
 detail_dev_cache() {
   local key="$1" p="$2"
   case "$key" in
-    .npm)
-      detail_item "$p/_cacache" "SAFE" "npm cache (~/.npm/_cacache)" "npm cache clean --force"
-      detail_item "$p/_npx"     "SAFE" "npx packages (~/.npm/_npx)"  "rm -rf \"$p/_npx\"  # reinstalled when used"
-      ;;
-    .gradle)
-      detail_item "$p/caches"        "MODERATE" "Gradle caches"                  "rm -rf \"$p/caches\"  # a rebuild downloads them again"
-      detail_item "$p/wrapper/dists" "MODERATE" "Gradle wrapper (distributions)" "# keep only the version in use: ls \"$p/wrapper/dists\""
-      ;;
     .cache)
       detail_item "$p/pip"           "SAFE"     "pip cache"           "pip cache purge"
       detail_item "$p/uv"            "SAFE"     "uv cache"            "uv cache clean"
@@ -2141,13 +2133,16 @@ fi
 
 # --- Scattered dev caches ---
 section "Dev tool caches (top level of \$HOME)"
-# format: dir|risk|command
+# format: dir|risk|command. The dir is what the command deletes, not its parent:
+# 'npm cache clean' empties _cacache and leaves _npx, often the bigger one.
 declare -a dev_dirs=(
-  '.npm|SAFE|npm cache clean --force'
+  '.npm/_cacache|SAFE|npm cache clean --force'
+  '.npm/_npx|SAFE|rm -rf "$HOME/.npm/_npx"  # packages npx downloaded; it reinstalls them when used (restart MCP servers and tools running from it)'
   '.pnpm-store|SAFE|pnpm store prune'
   '.yarn/cache|SAFE|yarn cache clean'
   '.cargo|REVIEW|# holds binaries installed in ~/.cargo/bin; do not delete it whole'
-  '.gradle|MODERATE|rm -rf "$HOME/.gradle/caches"  # a rebuild downloads them again'
+  '.gradle/caches|MODERATE|rm -rf "$HOME/.gradle/caches"  # a rebuild downloads them again'
+  '.gradle/wrapper/dists|MODERATE|# Gradle versions; keep only the ones your projects use'
   '.m2/repository|MODERATE|rm -rf "$HOME/.m2/repository"  # deps download again on the next build'
   '.ivy2|MODERATE|# ivy/sbt deps; download again on the next build'
   '.sbt|MODERATE|# sbt caches; regenerate on the next build'
