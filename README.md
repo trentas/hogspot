@@ -173,7 +173,7 @@ Each section only shows up if it exists on your machine — no Docker installed,
 | Area | macOS | Linux |
 |---|---|---|
 | **Disk overview** | APFS container + every volume (not just `/`) | `/`, `$HOME` and `/boot` separately; warns when `/boot` goes over 80%; swapfile and the ext4 reserve (with a `tune2fs` tip when the disk is tight) |
-| **Root map** | — | `/` by folder (opening up `/home`, `/var`, `/var/lib` and `/opt`), reconciled with `df`: without root it shows what couldn't be measured (and what Docker reports); with root, it points to deleted files still held open (`lsof +L1`) |
+| **Root map** | — | `/` by folder (opening up `/home`, `/var`, `/var/lib` and `/opt`), reconciled with `df`: without root it shows what couldn't be measured (and what Docker reports); with root, it points to deleted files still held open (`lsof +L1`) or, on Btrfs, to snapshots. Btrfs subvolumes (`/home`, `/var/log`...) count as part of the root |
 | **Local snapshots** | Time Machine (`tmutil`) | ZFS / Timeshift / Btrfs |
 | **Home** | Top N folders, Downloads, Trash | same (honors `xdg-user-dir`) |
 | **User caches** | `~/Library/Caches` | `~/.cache` (`$XDG_CACHE_HOME`) |

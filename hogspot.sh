@@ -955,11 +955,32 @@ done < <(swapon --show=NAME,TYPE,SIZE,USED --noheadings --bytes 2>/dev/null)
 # --- Root: where the space went (Linux) ---------------------------------------
 
 # Children of a directory on the same filesystem as the root (no symlinks and
-# no mounts like /proc, /boot or /media)
-# root_children <dir> <root device>
+# no mounts like /proc, /boot or /media). On Btrfs each subvolume has its own
+# device number; what they share is the number of the mount.
+# root_children <dir> <Btrfs mount device, or empty>
 root_children() {
+  local own dev type path
+  own=$(stat -c %d "$1" 2>/dev/null)
   find "$1" -mindepth 1 -maxdepth 1 -printf '%D\t%y\t%p\n' 2>/dev/null \
-    | awk -F'\t' -v dev="$2" '$1 == dev && $2 != "l" { print $3 }'
+    | while IFS=$'\t' read -r dev type path; do
+        [[ "$type" != l ]] || continue
+        [[ "$dev" == "$own" || ( -n "$2" && "$(btrfs_mount_dev "$path")" == "$2" ) ]] && printf '%s\n' "$path"
+      done
+}
+
+# Device of the mount a path is in, the same for all subvolumes of a Btrfs
+btrfs_mount_dev() {
+  findmnt -no MAJ:MIN -T "$1" 2>/dev/null | tr -d ' '
+}
+
+# Where the subvolumes of a Btrfs are mounted: du -x skips the ones inside a
+# folder it measures, like /var/cache/pacman/pkg
+# btrfs_mounts <mount device>
+btrfs_mounts() {
+  local dev target
+  findmnt -lno MAJ:MIN,TARGET 2>/dev/null | while read -r dev target; do
+    [[ "$dev" == "$1" ]] && printf '%s\n' "$target"
+  done
 }
 
 # Short note for the known folders in the root map
@@ -986,17 +1007,23 @@ section "Root (/) — where the space went"
 # Measures the root filesystem per folder and reconciles it with df's "used".
 # Folders that just group unrelated things go one level down (/var/lib, two),
 # otherwise /var or /home would hide Docker, snapd and Homebrew.
-rm_dev=$(stat -c %d / 2>/dev/null)
+rm_btrfs="" rm_mounts=""
+if [[ "$(stat -f -c %T / 2>/dev/null)" == btrfs ]]; then
+  rm_btrfs=$(btrfs_mount_dev /)
+  [[ -n "$rm_btrfs" ]] && rm_mounts=$(btrfs_mounts "$rm_btrfs")
+fi
 ROOT_SWAPS=$(swapon --show=NAME,TYPE --noheadings 2>/dev/null | awk '$2 == "file" {print $1}')
 rm_leaves=()
 rm_locked=""   # folders the user can't read: du would measure only 4 KB
-rm_queue=$(root_children / "$rm_dev")
+rm_seen=$'\n/\n'
+rm_queue=$(root_children / "$rm_btrfs")
 while [[ -n "$rm_queue" ]]; do
   rm_next=""
   while IFS= read -r e; do
-    [[ -n "$e" && "$e" != /lost+found ]] || continue
+    [[ -n "$e" && "$e" != /lost+found && "$rm_seen" != *$'\n'"$e"$'\n'* ]] || continue
+    rm_seen+="$e"$'\n'
     case "$e" in
-      /home|/opt|/var|/var/lib) rm_next+="$(root_children "$e" "$rm_dev")"$'\n' ;;
+      /home|/opt|/var|/var/lib) rm_next+="$(root_children "$e" "$rm_btrfs")"$'\n' ;;
       *)
         if [[ -d "$e" && ( ! -r "$e" || ! -x "$e" ) ]]; then
           rm_locked+="$e"$'\n'
@@ -1006,6 +1033,8 @@ while [[ -n "$rm_queue" ]]; do
     esac
   done <<< "$rm_queue"
   rm_queue="$rm_next"
+  # Last, so that what is mounted twice counts in its usual folder
+  [[ -n "$rm_queue" ]] || { rm_queue="$rm_mounts"; rm_mounts=""; }
 done
 [[ ${#rm_leaves[@]} -gt 0 ]] || return 0
 
@@ -1037,6 +1066,8 @@ rm_used_kb=$(df -Pk / 2>/dev/null | awk 'NR==2 {print $3}')
 rm_gap_kb=$(( ${rm_used_kb:-0} - rm_measured_kb ))
 out ""
 out "  ${C_BOLD}Measured: $(human_bytes $((rm_measured_kb * 1024))) of $(human_bytes $(( ${rm_used_kb:-0} * 1024 ))) used on /${C_RESET}"
+[[ -n "$rm_btrfs" && $rm_gap_kb -lt 0 ]] && \
+  note "  More than what is used: Btrfs compresses files and shares data between copies."
 # Under 1 GB the difference is noise (metadata, files changing during du)
 [[ $rm_gap_kb -ge 1048576 ]] || return 0
 if [[ $EUID -ne 0 ]]; then
@@ -1050,6 +1081,16 @@ if [[ $EUID -ne 0 ]]; then
   register_blind "$(human_bytes $((rm_gap_kb * 1024))) of the root is in folders only root can read (Docker, /root, journal) — to count it: sudo HOME=\"$HOME\" $0"
 else
   out "  ${C_YELLOW}$(human_bytes $((rm_gap_kb * 1024))) in use that no folder accounts for.${C_RESET}"
+  if [[ -n "$rm_btrfs" ]]; then
+    rm_list=$(snapshots_cmd btrfs)
+    note "  On Btrfs it is usually snapshots, which keep files that were deleted or changed since:"
+    out "    ${C_BOLD}${rm_list}${C_RESET}"
+    note "  If there are none, deleted files that some process still holds open:"
+    out "    ${C_BOLD}sudo lsof -nP +L1 | awk 'NR == 1 || \$7 > 104857600'${C_RESET}   ${C_DIM}# >100 MB; restart the process${C_RESET}"
+    register_tip 0 "$(human_bytes $((rm_gap_kb * 1024))) in use that no folder accounts for: Btrfs snapshots?" \
+      "$rm_list  # only lists; they are your restore points: delete only the ones you won't go back to"
+    return 0
+  fi
   note "  Deleted files that some process still holds open (the space only comes back when it closes them):"
   out "    ${C_BOLD}sudo lsof -nP +L1 | awk 'NR == 1 || \$7 > 104857600'${C_RESET}   ${C_DIM}# >100 MB; restart the process${C_RESET}"
   note "  Or files hidden under a mount point (written before the disk was mounted)."
@@ -2368,6 +2409,16 @@ measure_shared() {
   IT_SHARED[i]=$((kb * 1024 < IT_BYTES[i] ? kb * 1024 : IT_BYTES[i]))
 }
 
+# Command that lists the snapshots of a filesystem type (nothing if it has none)
+snapshots_cmd() {
+  case "$1" in
+    btrfs)
+      if command -v snapper >/dev/null 2>&1; then echo "sudo snapper list"
+      else echo "sudo btrfs subvolume list -s /"; fi ;;
+    zfs) echo "zfs list -t snapshot" ;;
+  esac
+}
+
 # What may be holding the space of files that were already deleted
 space_held_hint() {
   local fs="" list=""
@@ -2381,12 +2432,7 @@ space_held_hint() {
     # not df -T: it doesn't know the type of a Btrfs subvolume without its own mount
     fs=$(stat -f -c %T "$1" 2>/dev/null)
   fi
-  case "$fs" in
-    btrfs)
-      list="sudo btrfs subvolume list -s /"
-      command -v snapper >/dev/null 2>&1 && list="sudo snapper list" ;;
-    zfs) list="zfs list -t snapshot" ;;
-  esac
+  list=$(snapshots_cmd "$fs")
   if [[ -n "$list" ]]; then
     note "    Snapshots ($fs) may still hold it: the space only comes back when they go too."
     note "    To see them: $list"
