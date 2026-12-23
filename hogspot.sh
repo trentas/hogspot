@@ -103,7 +103,8 @@ if [[ $OS == macos ]]; then
   CACHE_DIR="$HOME/Library/Caches"
   APPDATA_DIR="$HOME/Library/Application Support"
   # On macOS we don't limit find to one filesystem: CloudStorage and volumes
-  # mounted inside the home may be exactly what is taking up space.
+  # mounted inside the home may be exactly what is taking up space. Network
+  # mounts are skipped one by one (see skip_network_mounts).
   XDEV=""
 else
   CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}"
@@ -396,6 +397,35 @@ container_df_bytes() {
     | awk '{s+=$1} END {print s+0}'
 }
 
+# Prints '<docker|podman> system df'. When it fails, says why and registers it
+# as not measured: the daemon can answer 'info' and still fail here.
+container_df() {
+  local tool="$1" name="$2" table err
+  if table=$("$tool" system df 2>/dev/null); then
+    printf '%s\n' "$table" | sed 's/^/    /'
+    return 0
+  fi
+  err=$("$tool" system df 2>&1 >/dev/null | awk 'NF { print substr($0, 1, 200); exit }' | tr -d '[:cntrl:]')
+  out "  ${C_YELLOW}⚠ '$tool system df' failed${err:+: $err}${C_RESET}"
+  register_blind "$name: what prune would free wasn't measured, because '$tool system df' failed${err:+ ($err)}"
+  return 1
+}
+
+# Containers whose removal Docker left halfway. They can't start again, and a
+# broken one makes 'docker system df' fail for all the others.
+dead_containers() {
+  local id name ids=""
+  while IFS=$'\t' read -r id name; do
+    [[ "$id" =~ ^[0-9a-f]+$ ]] || continue
+    [[ -n "$ids" ]] || out "  ${C_YELLOW}⚠ Dead containers (Docker couldn't finish removing them):${C_RESET}"
+    out "    $id  ${C_DIM}$name${C_RESET}"
+    ids+=" $id"
+  done < <(docker ps -a --filter status=dead --format '{{.ID}}\t{{.Names}}' 2>/dev/null)
+  [[ -n "$ids" ]] || return 0
+  out "  To remove them: ${C_BOLD}docker rm -f$ids${C_RESET}"
+  [[ "$1" -eq 0 ]] || register_blind "Docker: dead containers may be the cause; remove them and run again: docker rm -f$ids"
+}
+
 # Clears the spinner and temp files on exit (a single trap; INT/TERM
 # become exit so they don't override the cleanup in --report mode)
 cleanup() {
@@ -482,6 +512,39 @@ top_children_register() {
       done
 }
 
+# Network mounts below a folder, one path relative to it per line. Their files
+# aren't on this disk, or aren't loose files: OrbStack shows the inside of
+# containers and volumes at ~/OrbStack over NFS. macOS only: on Linux, -xdev
+# already leaves every other filesystem out.
+network_mounts() {
+  [[ $OS == macos ]] || return 0
+  local root
+  root=$(CDPATH='' cd -P -- "$1" 2>/dev/null && printf '%s' "$PWD") || return 0
+  # "<source> on <path> (<type>, local, ...)": only local volumes say "local"
+  mount 2>/dev/null | ROOT="${root%/}/" awk '
+    { at = index($0, " on /"); if (!at || !match($0, / \([^(]*\)$/)) next
+      path = substr($0, at + 4, RSTART - at - 4)
+      flags = substr($0, RSTART + 2, RLENGTH - 3)
+      if (index(", " flags ",", ", local,")) next
+      if (index(path, ENVIRON["ROOT"]) == 1) print substr(path, length(ENVIRON["ROOT"]) + 1) }'
+}
+
+# Sets MOUNT_PRUNE to the find tests that match the network mounts below a
+# folder, each one followed by -o, and says what is left out.
+# skip_network_mounts <folder> <folder as find prints it>
+MOUNT_PRUNE=()
+skip_network_mounts() {
+  local rel pattern
+  MOUNT_PRUNE=()
+  while IFS= read -r rel; do
+    [[ -n "$rel" ]] || continue
+    # -path takes a pattern, and the folder names are literal
+    pattern=$(printf '%s' "${2%/}/$rel" | sed 's/[][*?\\]/\\&/g')
+    MOUNT_PRUNE+=(-path "$pattern" -o)
+    note "  Network mount left out: $(tilde "${1%/}/$rel")"
+  done < <(network_mounts "$1")
+}
+
 # Looks for big files (>=MIN MB) in a directory, with limited depth
 big_files() {
   local dir="$1"
@@ -489,10 +552,12 @@ big_files() {
   local depth="${3:-4}"
   local n="${4:-$TOP_N}"
   [[ -d "$dir" ]] || return
+  skip_network_mounts "$dir" "$dir"
   # -exec instead of xargs: with no results, GNU xargs runs 'du' with no
   # arguments and measures the current directory
   # shellcheck disable=SC2086  # $XDEV is a single flag (or empty)
-  find "$dir" $XDEV -maxdepth "$depth" -type f -size +"${min_mb}"M -exec du -k {} + 2>/dev/null \
+  find "$dir" $XDEV -maxdepth "$depth" \( ${MOUNT_PRUNE[@]+"${MOUNT_PRUNE[@]}"} -false \) -prune -o \
+      -type f -size +"${min_mb}"M -exec du -k {} + 2>/dev/null \
     | sort -rn \
     | head -n "$n" \
     | while IFS=$'\t' read -r kb f; do
@@ -505,8 +570,10 @@ big_files_register() {
   local dir="$1" min_mb="$2" depth="$3" n="$4" risk="$5" label="$6"
   [[ -d "$dir" ]] || return 0
   local found
+  skip_network_mounts "$dir" "$dir"
   # shellcheck disable=SC2086
-  found=$(find "$dir" $XDEV -maxdepth "$depth" -type f -size +"${min_mb}"M -exec du -k {} + 2>/dev/null \
+  found=$(find "$dir" $XDEV -maxdepth "$depth" \( ${MOUNT_PRUNE[@]+"${MOUNT_PRUNE[@]}"} -false \) -prune -o \
+      -type f -size +"${min_mb}"M -exec du -k {} + 2>/dev/null \
     | sort -rn | head -n "$n")
   if [[ -z "$found" ]]; then
     note "  (no files over ${min_mb} MB)"
@@ -578,6 +645,7 @@ scan_projects() {
   if [[ $PROJECTS_ONLY -eq 0 || "$PROJECT_PHYSICAL_ROOT" == "$(cd -P -- "$HOME" && pwd -P)" ]]; then
     home_prune=(-path './.*' -o -path './Library' -o -path './snap' -o -path './go/pkg' -o)
   fi
+  skip_network_mounts "$PROJECT_ROOT" .
   # shellcheck disable=SC2086  # $XDEV is a single flag (or empty)
   while IFS= read -r -d '' p; do
     p="${PROJECT_ROOT%/}/${p#./}"
@@ -594,7 +662,7 @@ scan_projects() {
       list+="$p"$'\n'
     fi
   done < <(cd -- "$PROJECT_ROOT" && find . $XDEV \
-      \( ${home_prune[@]+"${home_prune[@]}"} \( -name .git -type d \) \) -prune -o \
+      \( ${home_prune[@]+"${home_prune[@]}"} ${MOUNT_PRUNE[@]+"${MOUNT_PRUNE[@]}"} \( -name .git -type d \) \) -prune -o \
       \( -type d \( -name node_modules -o -name .next -o -name .nuxt -o -name .svelte-kit \
                    -o -name .turbo -o -name .parcel-cache -o -name target \) -prune -print0 \) -o \
       \( -type f -name .git -print0 \) 2>/dev/null)
@@ -1924,11 +1992,16 @@ fi
 
 if [[ $docker_running -eq 1 ]]; then
   out "  ${C_DIM}docker system df:${C_RESET}"
-  docker system df 2>/dev/null | sed 's/^/    /'
+  docker_df_failed=0
+  if container_df docker Docker; then
+    # The table's RECLAIMABLE column is what prune would free
+    docker_total_bytes=$(container_df_bytes docker Reclaimable)
+    register_opp "${docker_total_bytes:-0}" "REVIEW" "" "Docker (reclaimable images/containers/volumes)" "docker system prune -a --volumes  # CAREFUL: deletes unattached volumes"
+  else
+    docker_df_failed=1
+  fi
+  dead_containers "$docker_df_failed"
   out ""
-  # The table's RECLAIMABLE column is what prune would free
-  docker_total_bytes=$(container_df_bytes docker Reclaimable)
-  register_opp "${docker_total_bytes:-0}" "REVIEW" "" "Docker (reclaimable images/containers/volumes)" "docker system prune -a --volumes  # CAREFUL: deletes unattached volumes"
   out "  ${C_GREEN}To clean unused images, networks and build cache:${C_RESET}"
   out "    ${C_BOLD}docker system prune -a --volumes${C_RESET}   ${C_RED}# careful: deletes unattached volumes${C_RESET}"
 elif [[ $has_orbstack -eq 1 ]]; then
@@ -1977,10 +2050,11 @@ fi
 if [[ $has_podman -eq 1 ]]; then
   out ""
   out "  ${C_DIM}podman system df:${C_RESET}"
-  podman system df 2>/dev/null | sed 's/^/    /'
-  podman_bytes=$(container_df_bytes podman Reclaimable)
-  register_opp "${podman_bytes:-0}" "REVIEW" "" "Podman (reclaimable images/containers/volumes)" \
-    "podman system prune -a --volumes"
+  if container_df podman Podman; then
+    podman_bytes=$(container_df_bytes podman Reclaimable)
+    register_opp "${podman_bytes:-0}" "REVIEW" "" "Podman (reclaimable images/containers/volumes)" \
+      "podman system prune -a --volumes"
+  fi
   out "  ${C_GREEN}To clean up:${C_RESET} ${C_BOLD}podman system prune -a --volumes${C_RESET}"
 fi
 
