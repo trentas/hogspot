@@ -33,6 +33,51 @@ class ProjectsTest(unittest.TestCase):
         return subprocess.run([SCRIPT, "--no-color", *args], env=self.env, cwd=self.root,
                               text=True, capture_output=True, check=check, timeout=60)
 
+    def menu(self, *args):
+        """Opens the menu and returns (summary, ask), where ask(answer, prompt) gives the output up to prompt."""
+        master, slave = pty.openpty()
+        proc = subprocess.Popen([SCRIPT, "--no-color", *args], env=self.env, cwd=self.root,
+                                stdin=slave, stdout=slave, stderr=slave)
+        os.close(slave)
+        self.addCleanup(os.close, master)
+        self.addCleanup(proc.wait, 5)
+        self.addCleanup(proc.kill)
+
+        def ask(answer, prompt="› "):
+            if answer is not None:
+                os.write(master, (answer + "\n").encode())
+            data = b""
+            deadline = time.monotonic() + 30
+            while prompt.encode() not in data:
+                chunk = b""
+                if select.select([master], [], [], max(0, deadline - time.monotonic()))[0]:
+                    try:
+                        chunk = os.read(master, 65536)
+                    except OSError:  # how Linux says that the other side closed
+                        pass
+                if not chunk:
+                    self.fail(f"Waiting for {prompt!r}: {data.decode(errors='replace')}")
+                data += chunk
+            return data.decode().replace("\r", "")
+        return ask(None), ask
+
+    def number(self, text, name):
+        """The number of the menu item or picker row that ends with or contains name."""
+        return re.search(r"^\s*(\d+)\. .*" + re.escape(name), text, re.M)[1]
+
+    def git(self, repo, *args):
+        return subprocess.run(["git", "-C", repo, "-c", "user.name=Test", "-c", "user.email=test@localhost",
+                               "-c", "commit.gpgsign=false", *args],
+                              env=self.env, check=True, text=True, capture_output=True).stdout.strip()
+
+    def fake_lsof(self, text):
+        """Puts an lsof first on the PATH; it prints $HOME/open, one path per line."""
+        bins = self.root / "fake"
+        bins.mkdir(exist_ok=True)
+        (bins / "lsof").write_text("#!/bin/bash\n" + text)
+        (bins / "lsof").chmod(0o755)
+        self.env["PATH"] = f"{bins}:{os.environ['PATH']}"
+
     def test_focused_report_and_restore(self):
         pkg = self.src / "packages" / "app"
         (pkg / "node_modules").mkdir(parents=True)
@@ -181,6 +226,49 @@ class ProjectsTest(unittest.TestCase):
         self.assertTrue((moved / "node_modules" / "shared").is_file())
         send("")
         self.assertEqual(0, proc.wait(timeout=10))
+
+    def test_folders_in_use_or_tracked_stay(self):
+        opened = self.home / "open"
+        opened.write_text("/somewhere/else\n")
+        self.fake_lsof('echo p1; sed "s/^/n/" "$HOME/open"\n')
+        paths = {name: self.src / name / "node_modules" for name in ("free", "busy", "tracked", "later", "caf\u00e9 \\x")}
+        for path in paths.values():
+            path.mkdir(parents=True)
+            (path / "file").touch()
+        self.git(self.src, "init", "-q")
+        self.git(self.src, "add", "-f", "tracked/node_modules/file")
+        opened.write_text(f"/somewhere/else\n{paths['busy']}/file\n"
+                          + str(self.src) + "/caf\\xc3\\xa9 \\\\x/node_modules\n")
+        summary, ask = self.menu("--projects", self.src)
+        item = self.number(summary, "node_modules: 5 project")
+        rows = ask(item, "Enter to go back): ")
+        self.assertEqual(2, rows.count("Kept: in use by a running program"))
+        self.assertEqual(1, rows.count("Kept: holds files tracked by git"))
+        self.assertRegex(rows, r"  2\. ")
+        self.assertNotRegex(rows, r"  3\. ")
+        self.assertNotIn("Couldn't check", ask("1-2", "[y/N] "))
+        # Opened while the question was on the screen
+        opened.write_text(f"{paths['later']}\n")
+        result = ask("y")
+        self.assertIn(f"Could not remove {paths['later']}: in use by a running program", result)
+        self.assertIn(f"Removed {paths['free']}", result)
+        self.assertEqual({"busy", "tracked", "later", "caf\u00e9 \\x"}, {name for name, path in paths.items() if path.exists()})
+
+    def test_lsof_that_fails_is_not_an_ok(self):
+        (self.src / "node_modules").mkdir()
+        # It printed something before it failed
+        self.fake_lsof("echo n/somewhere; exit 1\n")
+        summary, ask = self.menu("--projects", self.src)
+        ask(self.number(summary, "node_modules: 1 project"), "Enter to go back): ")
+        self.assertIn("Couldn't check which folders are in use", ask("1", "[y/N] "))
+
+    @unittest.skipUnless(shutil.which("lsof"), "needs lsof")
+    def test_real_lsof(self):
+        path = self.src / "caf\u00e9" / "node_modules"
+        path.mkdir(parents=True)
+        with open(path / "file", "w"):
+            summary, ask = self.menu("--projects", self.src)
+            self.assertIn("in use by a running program", ask(self.number(summary, "node_modules: 1 project")))
 
     def test_downloads_overlap(self):
         deps = self.home / "Downloads" / "demo" / "node_modules"

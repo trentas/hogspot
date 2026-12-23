@@ -218,6 +218,7 @@ BLIND_FILE=$(mktemp)   # what was left out of the count (no root, daemon stopped
 FULL_OUT=$(mktemp)     # full report, section by section
 NODE_MODULES_FILE=$(mktemp)  # scan sizes and paths, largest first
 BUILDS_FILE=$(mktemp)
+OPEN_FILE=$(mktemp)    # files that running programs have open
 NODE_MODULES_ACTION='# Choose project folders in the interactive menu. For manual cleanup, run rm -rf -- node_modules inside the chosen project.'
 BUILDS_ACTION='# Choose build folders in the interactive menu. The next build regenerates them.'
 
@@ -442,7 +443,7 @@ dead_containers() {
 # become exit so they don't override the cleanup in --report mode)
 cleanup() {
   [[ -t 2 ]] && printf '\r\033[K' >&2
-  rm -f "$OPPS_FILE" "$BLIND_FILE" "$FULL_OUT" "$NODE_MODULES_FILE" "$BUILDS_FILE"
+  rm -f "$OPPS_FILE" "$BLIND_FILE" "$FULL_OUT" "$NODE_MODULES_FILE" "$BUILDS_FILE" "$OPEN_FILE"
   return 0
 }
 trap cleanup EXIT
@@ -2930,6 +2931,63 @@ enter_project_parent() {
   fi
 }
 
+# Lists the files that running programs have open, once for all the folders to
+# check. OPEN_KNOWN stays 0 when lsof is missing or fails: then nobody knows,
+# which is not the same as "nothing is open".
+OPEN_KNOWN=0
+load_open_files() {
+  local args=(-nP -w -Fn) line list backslash=$'\\'
+  OPEN_KNOWN=0
+  : > "$OPEN_FILE"
+  command -v lsof >/dev/null 2>&1 || return 0
+  [[ $EUID -eq 0 ]] || args+=(-u "$EUID")
+  list=$(lsof "${args[@]}" 2>/dev/null) || return 0
+  list=$(printf '%s\n' "$list" | sed -n 's|^n/|/|p')
+  # lsof writes what the locale can't print as \xNN, and a backslash as \\
+  { printf '%s\n' "$list" | grep -vF "$backslash"
+    printf '%s\n' "$list" | grep -F "$backslash" | while IFS= read -r line; do printf '%b\n' "$line"; done
+  } | grep '^/' > "$OPEN_FILE"
+  [[ -s "$OPEN_FILE" ]] && OPEN_KNOWN=1
+  return 0
+}
+
+# Does a running program have this folder, or something in it, open?
+folder_in_use() {
+  local parent
+  parent=$(CDPATH='' cd -P -- "${1%/*}/" 2>/dev/null && printf '%s' "$PWD") || return 1
+  # The macOS disk usually ignores case, and the path may have been typed
+  DIR="${parent%/}/${1##*/}" awk -v nocase="$([[ $OS == macos ]] && echo 1)" '
+    BEGIN { dir = ENVIRON["DIR"]; if (nocase) dir = tolower(dir) }
+    { file = nocase ? tolower($0) : $0
+      if (file == dir || index(file, dir "/") == 1) { found = 1; exit } }
+    END { exit !found }' "$OPEN_FILE"
+}
+
+# Why git says this folder isn't disposable (nothing when it is)
+git_problem() {
+  local parent="${1%/*}" dir tracked
+  dir=$(CDPATH='' cd -P -- "$parent/" 2>/dev/null && printf '%s' "$PWD") || return 0
+  while [[ -n "$dir" && ! -e "$dir/.git" ]]; do dir=${dir%/*}; done
+  [[ -n "$dir" || -e /.git ]] || return 0   # not in a repository
+  if ! command -v git >/dev/null 2>&1 ||
+     ! tracked=$(as_home_owner git --literal-pathspecs -C "$parent/" ls-files -- "${1##*/}" 2>/dev/null | sed -n 1p); then
+    echo "couldn't ask git whether it holds tracked files"
+  elif [[ -n "$tracked" ]]; then
+    echo "holds files tracked by git"
+  fi
+}
+
+# check_folder <path> <action> — can this folder of a picker be deleted now?
+# Fails with the reason in PROBLEM. Call load_open_files first.
+PROBLEM=""
+check_folder() {
+  PROBLEM=""
+  if ! (enter_project_parent "$1" "$2"); then PROBLEM="moved or changed since the scan"
+  elif folder_in_use "$1"; then PROBLEM="in use by a running program"
+  else PROBLEM=$(git_problem "$1"); fi
+  [[ -z "$PROBLEM" ]]
+}
+
 remove_project_folder() (
   enter_project_parent "$1" "$2" || return 1
   if [[ $EUID -eq 0 && -n "${SUDO_USER:-}" ]]; then
@@ -3038,13 +3096,20 @@ refresh_project_items() {
 select_project_folders() {
   local item="$1" action="${IT_CMD[$1]}" file="$NODE_MODULES_FILE" title="Project node_modules"
   local paths=() kb path modified line sel i chosen="" available=0 size="size unavailable"
-  local parent device devices=" " disks=() expected=0 chosen_paths=() shared
+  local parent device devices=" " disks=() expected=0 chosen_paths=() shared refused=0
   if [[ "$action" == "$BUILDS_ACTION" ]]; then file="$BUILDS_FILE"; title="Build artifacts"; fi
   out ""
   printf '  %s%s%s\n' "$C_BOLD" "$title" "$C_RESET"
+  load_open_files
   printf '       %10s  %-10s  %s\n' "Scan size" "Modified" "Folder"
   while IFS=$'\t' read -r kb path; do
-    (enter_project_parent "$path" "$action") || continue
+    [[ -e "$path" ]] || continue
+    if ! check_folder "$path" "$action"; then
+      refused=$((refused + 1))
+      printf '    -  %10s  %-10s  %s\n' "$(human_bytes "$((kb * 1024))")" "" "$(tilde "$path")"
+      printf '         %sKept: %s%s\n' "$C_YELLOW" "$PROBLEM" "$C_RESET"
+      continue
+    fi
     if [[ $OS == macos ]]; then
       modified=$(stat -f '%Sm' -t '%Y-%m-%d' "$path" 2>/dev/null)
     else
@@ -3057,7 +3122,8 @@ select_project_folders() {
     project_context "$path"
   done < "$file"
   if [[ $available -eq 0 ]]; then
-    note "  No scanned folders remain in this group."
+    if [[ $refused -gt 0 ]]; then note "  None of these folders can be removed now."
+    else note "  No scanned folders remain in this group."; fi
     refresh_project_items
     return 0
   fi
@@ -3085,9 +3151,18 @@ select_project_folders() {
   else
     note "  Files shared with other folders may stay on disk."
   fi
+  [[ $OPEN_KNOWN -eq 1 ]] || \
+    out "  ${C_YELLOW}⚠ Couldn't check which folders are in use (lsof is missing or failed). Close what uses them first.${C_RESET}"
   confirm "Remove the selected folders ($size)?" || { note "  Nothing was removed."; return 0; }
+  # The answer may have taken a while
+  load_open_files
   for i in $sel; do
     path=${paths[i]}
+    if ! check_folder "$path" "$action"; then
+      expected=0   # part of it stays: nothing to compare with
+      printf '  %s⚠ Could not remove %s: %s%s\n' "$C_YELLOW" "$(tilde "$path")" "$PROBLEM" "$C_RESET"
+      continue
+    fi
     parent=${path%/*}
     parent=${parent:-/}
     if [[ $OS == macos ]]; then device=$(stat -f %d "$parent" 2>/dev/null); else device=$(stat -c %d "$parent" 2>/dev/null); fi
