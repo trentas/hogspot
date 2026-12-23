@@ -219,14 +219,16 @@ FULL_OUT=$(mktemp)     # full report, section by section
 NODE_MODULES_FILE=$(mktemp)  # scan sizes and paths, largest first
 BUILDS_FILE=$(mktemp)
 NATIVE_FILE=$(mktemp)
+SESSIONS_FILE=$(mktemp)
 OPEN_FILE=$(mktemp)    # files that running programs have open
 NODE_MODULES_ACTION='# Choose project folders in the interactive menu. For manual cleanup, run rm -rf -- node_modules inside the chosen project.'
 BUILDS_ACTION='# Choose build folders in the interactive menu. The next build regenerates them.'
 NATIVE_ACTION='# Choose old builds in the interactive menu. They may hold signed packages that a new build does not reproduce.'
+SESSIONS_ACTION='# Choose Claude Code sessions in the interactive menu. Their temporary files may hold work that was not saved anywhere else.'
 
 # The groups of folders the menu lets you choose from, in the order in which
 # they are charged for the hard links they share.
-PICKERS=("$BUILDS_ACTION" "$NATIVE_ACTION" "$NODE_MODULES_ACTION")
+PICKERS=("$BUILDS_ACTION" "$NATIVE_ACTION" "$SESSIONS_ACTION" "$NODE_MODULES_ACTION")
 
 is_project_action() {
   [[ "$1" == "# Choose "*" in the interactive menu."* ]]
@@ -238,6 +240,7 @@ picker_file() {
     "$NODE_MODULES_ACTION") echo "$NODE_MODULES_FILE" ;;
     "$BUILDS_ACTION") echo "$BUILDS_FILE" ;;
     "$NATIVE_ACTION") echo "$NATIVE_FILE" ;;
+    "$SESSIONS_ACTION") echo "$SESSIONS_FILE" ;;
   esac
 }
 
@@ -255,6 +258,7 @@ picker_desc() {
     "$NODE_MODULES_ACTION") echo "node_modules: $2 project folder(s)" ;;
     "$BUILDS_ACTION") echo "Build artifacts: $2 project folder(s)" ;;
     "$NATIVE_ACTION") echo "Game and native builds: $2 item(s) in build folders" ;;
+    "$SESSIONS_ACTION") echo "Claude Code temporary files: $2 session(s)" ;;
   esac
 }
 
@@ -475,7 +479,7 @@ dead_containers() {
 # become exit so they don't override the cleanup in --report mode)
 cleanup() {
   [[ -t 2 ]] && printf '\r\033[K' >&2
-  rm -f "$OPPS_FILE" "$BLIND_FILE" "$FULL_OUT" "$NODE_MODULES_FILE" "$BUILDS_FILE" "$NATIVE_FILE" "$OPEN_FILE"
+  rm -f "$OPPS_FILE" "$BLIND_FILE" "$FULL_OUT" "$NODE_MODULES_FILE" "$BUILDS_FILE" "$NATIVE_FILE" "$SESSIONS_FILE" "$OPEN_FILE"
   return 0
 }
 trap cleanup EXIT
@@ -686,6 +690,119 @@ project_group_sizes() {
       rest in group { count[group[rest]]++; kb[group[rest]] += $1 }
       END { for (g = 0; g < 20; g++) if (count[g]) printf "%d\t%d\t%.0f\n", g, count[g], kb[g] * 1024 }'
   }
+}
+
+# Where Claude Code keeps the temporary files of its sessions, one real path per
+# line. The folder is in a place where anyone can create one: it has to be ours.
+claude_tmp_roots() {
+  local uid="$EUID" base root bases=(/tmp)
+  [[ $EUID -eq 0 && -n "${SUDO_UID:-}" ]] && uid="$SUDO_UID"
+  [[ $OS == linux ]] && bases+=("${TMPDIR:-/tmp}")
+  [[ -z "${CLAUDE_CODE_TMPDIR:-}" ]] || bases=("$CLAUDE_CODE_TMPDIR")
+  for base in "${bases[@]}"; do
+    root="${base%/}/claude-$uid"
+    [[ -d "$root" && ! -L "$root" && "$(owner_of "$root")" == "$uid" ]] || continue
+    (CDPATH='' cd -P -- "$root" 2>/dev/null && printf '%s\n' "$PWD")
+  done | awk '!seen[$0]++'
+}
+
+owner_of() {
+  if [[ $OS == macos ]]; then stat -f %u "$1" 2>/dev/null; else stat -c %u "$1" 2>/dev/null; fi
+}
+
+# Is this path the folder of a session? They are s/<number> and
+# <project>/<session id>.
+is_claude_session() {
+  local root rest re='^(s/[0-9]+|-[^/]*/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$'
+  while IFS= read -r root; do
+    rest="${1#"$root/"}"
+    [[ -n "$root" && "$rest" != "$1" && "$rest" =~ $re ]] && return 0
+  done <<< "$CLAUDE_ROOTS"
+  return 1
+}
+
+scan_claude_sessions() {
+  local root dir
+  while IFS= read -r root; do
+    [[ -n "$root" ]] || continue
+    for dir in "$root"/s/* "$root"/-*/*; do
+      [[ -d "$dir" && ! -L "$dir" && "$dir" != *[[:cntrl:]]* ]] && is_claude_session "$dir" && du -sk "$dir" 2>/dev/null
+    done
+  done <<< "$CLAUDE_ROOTS" | sort -rn | awk -F'\t' -v min="$MIN_LIST_KB" '$1 >= min' > "$SESSIONS_FILE"
+}
+
+# When the oldest Claude Code still running started, in seconds since 1970:
+# 0 when none is, nothing when there is no way to know.
+claude_running_since() {
+  local uid="$EUID" list
+  [[ $EUID -eq 0 && -n "${SUDO_UID:-}" ]] && uid="$SUDO_UID"
+  # The name of the program, and the command line for the one that runs on node
+  list=$(ps -axo uid=,etime=,comm= 2>/dev/null && ps -axo uid=,etime=,args= 2>/dev/null) || return 0
+  [[ -n "$list" ]] || return 0
+  printf '%s\n' "$list" | awk -v uid="$uid" -v now="$(date +%s)" '
+    $1 == uid && ($0 ~ /[ \/]claude$/ || $3 ~ /(^|\/)claude$/ || $0 ~ /\/claude\/versions\/|\/claude-code\/cli/) {
+      n = split($2, t, /[-:]/)   # [[days-]hours:]minutes:seconds
+      age = t[n] + 60 * t[n-1] + (n > 2 ? 3600 * t[n-2] : 0) + (n > 3 ? 86400 * t[n-3] : 0)
+      if (age > oldest) oldest = age
+      found = 1
+    }
+    END { print found ? now - oldest : 0 }'
+}
+
+# Why this session can't go now. An idle session has no open files, so what
+# Claude Code was running since the folder appeared also counts.
+session_problem() {
+  local id="${1##*/}" file pid started born
+  [[ $OPEN_KNOWN -eq 1 ]] || { echo "couldn't check whether it is in use (lsof is missing or failed)"; return; }
+  [[ "$id" == "${CLAUDE_CODE_SESSION_ID:-}" ]] && { echo "hogspot is running in this session"; return; }
+  for file in "$HOME"/.claude*/sessions/*.json "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/sessions/*.json; do
+    pid="${file##*/}"; pid="${pid%.json}"
+    [[ -f "$file" && "$pid" =~ ^[0-9]+$ ]] && grep -qF "\"$id\"" "$file" 2>/dev/null && ps -p "$pid" >/dev/null 2>&1 &&
+      { echo "the session is open"; return; }
+  done
+  started=$(claude_running_since)
+  [[ -n "$started" ]] || { echo "couldn't check whether Claude Code is running"; return; }
+  [[ $started -gt 0 ]] || return 0
+  # Not every Linux filesystem records when a folder was created
+  if [[ $OS == macos ]]; then born=$(stat -f %B "$1" 2>/dev/null); else born=$(stat -c %W "$1" 2>/dev/null); fi
+  [[ "$born" =~ ^[1-9][0-9]*$ ]] || born=$started
+  # A few seconds go by between the start of the program and its folder
+  if [[ $born -ge $((started - 5)) || $(newest_change "$1") -ge $((started - 5)) ]]; then
+    echo "may belong to a Claude Code that is still running. Quit it to clean this up"
+  fi
+}
+
+# Repositories in a folder and what would be lost with them, as
+# "<count> <with uncommitted changes> <with commits on no remote>".
+# A linked worktree leaves its branches in the main repository.
+unsaved_repos() {
+  local entry repo n=0 dirty=0 unpushed=0 revs
+  while IFS= read -r -d '' entry; do
+    repo="${entry%/.git}"
+    n=$((n + 1))
+    [[ -z "$(as_home_owner git --no-optional-locks -c core.fsmonitor=false -C "$repo" status --porcelain 2>&1 | sed -n 1p)" ]] || dirty=$((dirty + 1))
+    revs=(HEAD --branches)
+    if [[ -f "$entry" ]]; then
+      as_home_owner git -C "$repo" symbolic-ref -q HEAD >/dev/null 2>&1 && continue
+      revs=(HEAD)
+    elif ! as_home_owner git -C "$repo" rev-parse -q --verify HEAD >/dev/null 2>&1; then
+      revs=(--branches)
+    fi
+    [[ -z "$(as_home_owner git -C "$repo" rev-list -n 1 "${revs[@]}" --not --remotes 2>/dev/null)" ]] || unpushed=$((unpushed + 1))
+  done < <(find "$1" -name node_modules -prune -o -name .git -prune -print0 2>/dev/null)
+  echo "$n $dirty $unpushed"
+}
+
+# Removes the linked worktrees of repositories outside the folder the way git
+# wants, or their repository keeps a stale entry. Without --force: with changes
+# in one of them it fails, and the folder stays.
+remove_linked_worktrees() {
+  local entry main
+  while IFS= read -r -d '' entry; do
+    main=$(as_home_owner git -C "${entry%/.git}" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || continue
+    [[ "$main" == "$1"/* ]] && continue
+    as_home_owner git --git-dir="$main" worktree remove "${entry%/.git}" 2>/dev/null || return 1
+  done < <(find "$1" -name node_modules -prune -o -name .git -type f -print0 2>/dev/null)
 }
 
 # Does this folder hold a project that writes its builds to build/ or builds/?
@@ -2403,6 +2520,21 @@ if [[ -d "$cc_projects" ]]; then
   fi
 fi
 
+if [[ $QUICK -eq 1 ]]; then
+  [[ -z "$CLAUDE_ROOTS" ]] || register_blind "--quick: the temporary files of Claude Code sessions weren't measured"
+else
+  scan_claude_sessions
+  if [[ -s "$SESSIONS_FILE" ]]; then
+    out ""
+    note "Temporary files of Claude Code sessions:"
+    while IFS=$'\t' read -r kb p; do
+      printf "  %8s  %s\n" "$(human_bytes $((kb * 1024)))" "$p"
+    done < "$SESSIONS_FILE"
+    read -r cc_n cc_kb <<< "$(awk '{ s += $1 } END { print NR, s }' "$SESSIONS_FILE")"
+    register_opp $((cc_kb * 1024)) "$(picker_risk "$SESSIONS_ACTION")" "" "$(picker_desc "$SESSIONS_ACTION" "$cc_n")" "$SESSIONS_ACTION"
+  fi
+fi
+
 if [[ $DETAIL -eq 0 ]]; then
   out ""
   note "Run with --detail to see the breakdown and commands per subfolder."
@@ -3019,6 +3151,10 @@ run_items() {
 # literal directory entry. Reject symlink swaps and recheck build markers.
 enter_project_parent() {
   local path="$1" action="$2" parent="${1%/*}" root="${PROJECT_ROOT%/}" leaf="${1##*/}" expected
+  if [[ "$action" == "$SESSIONS_ACTION" ]]; then
+    is_claude_session "$path" && cd -P -- "$parent" && [[ "$PWD" == "$parent" && -d "$leaf" && ! -L "$leaf" ]]
+    return
+  fi
   [[ "$path" == "$root/"* ]] || return 1
   cd -P -- "${parent:-/}" || return 1
   expected="${PROJECT_PHYSICAL_ROOT%/}${parent#"$root"}"
@@ -3162,6 +3298,7 @@ check_folder() {
   if [[ -z "$PROBLEM" && "$2" == "$NATIVE_ACTION" && -n "$(find "$1" -name .git -prune -print 2>/dev/null | sed -n 1p)" ]]; then
     PROBLEM="holds a git repository"
   fi
+  [[ -n "$PROBLEM" || "$2" != "$SESSIONS_ACTION" ]] || PROBLEM=$(session_problem "$1")
   [[ -z "$PROBLEM" ]]
 }
 
@@ -3233,8 +3370,17 @@ project_context() {
 
 # What the picker says about a folder, below its name
 picker_context() {
-  local packages
-  if [[ "$2" == "$NATIVE_ACTION" ]]; then
+  local packages repos dirty unpushed
+  if [[ "$2" == "$SESSIONS_ACTION" ]]; then
+    read -r repos dirty unpushed <<< "$(unsaved_repos "$1")"
+    [[ $repos -gt 0 ]] || return 0
+    if [[ $((dirty + unpushed)) -eq 0 ]]; then
+      note "         Git: $repos repositories, nothing unsaved"
+    else
+      printf '         %sGit: %d repositories, %d with uncommitted changes, %d with commits on no remote%s\n' \
+        "$C_YELLOW" "$repos" "$dirty" "$unpushed" "$C_RESET"
+    fi
+  elif [[ "$2" == "$NATIVE_ACTION" ]]; then
     packages=$(release_packages "$1")
     [[ -z "$packages" ]] || printf '         %sHolds packages: %s%s\n' "$C_YELLOW" "$packages" "$C_RESET"
   else
@@ -3311,7 +3457,7 @@ select_project_folders() {
       printf '         %sKept: %s%s\n' "$C_YELLOW" "$PROBLEM" "$C_RESET"
       continue
     fi
-    if [[ "$action" == "$NATIVE_ACTION" ]]; then
+    if [[ "$action" == "$NATIVE_ACTION" || "$action" == "$SESSIONS_ACTION" ]]; then
       ages+=("$(newest_change "$path")")
       modified=$(date_of "${ages[available]}")
     elif [[ $OS == macos ]]; then
@@ -3364,6 +3510,9 @@ select_project_folders() {
   fi
   [[ $OPEN_KNOWN -eq 1 ]] || \
     out "  ${C_YELLOW}⚠ Couldn't check which folders are in use (lsof is missing or failed). Close what uses them first.${C_RESET}"
+  if [[ "$action" == "$SESSIONS_ACTION" && "$(claude_running_since)" != 0 ]]; then
+    out "  ${C_YELLOW}⚠ Claude Code is running. An old session you resumed and left idle doesn't show up as in use.${C_RESET}"
+  fi
   if [[ "$action" == "$NATIVE_ACTION" ]]; then
     size_of=(stat -c %s); [[ $OS == macos ]] && size_of=(stat -f %z)
     small=$(for path in "${chosen_paths[@]}"; do small_unsaved "$path"; done | xargs -0 "${size_of[@]}" 2>/dev/null \
@@ -3399,6 +3548,11 @@ select_project_folders() {
     if [[ -n "$device" && "$devices" != *" $device "* ]]; then
       devices+="$device "
       disks+=("$(tilde "$parent")" "$(avail_kb "$parent")" "$parent")
+    fi
+    if [[ "$action" == "$SESSIONS_ACTION" ]] && ! remove_linked_worktrees "$path"; then
+      expected=0
+      printf '  %s⚠ Could not remove %s: git refused to remove a worktree in it%s\n' "$C_YELLOW" "$(tilde "$path")" "$C_RESET"
+      continue
     fi
     if remove_project_folder "$path" "$action"; then
       printf '  %s✓ Removed %s%s\n' "$C_GREEN" "$(tilde "$path")" "$C_RESET"
@@ -3528,6 +3682,7 @@ menu() {
 # MAIN
 # =============================================================================
 
+CLAUDE_ROOTS=$(claude_tmp_roots)   # here: the scan runs in a subshell, and the menu needs it too
 print_header
 if [[ $FULL -eq 1 ]]; then
   full_report | tee "$FULL_OUT"

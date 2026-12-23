@@ -184,7 +184,7 @@ Each section only shows up if it exists on your machine — no Docker installed,
 | **Browsers** | Chrome: HTTP cache, PWAs, `component_crx_cache` | Chrome, Chromium, Brave, Edge, Vivaldi, Firefox (incl. snap and Flatpak) |
 | **Homebrew** | Conservative **and** aggressive dry-runs, with the real gain of each; Cellar size and orphaned dependencies | same, if installed |
 | **Containers** | Docker, OrbStack, Colima, Lima | Docker (incl. `/var/lib/containerd`), Podman |
-| **Dev caches** | `.npm` (npm cache and npx packages apart: `npm cache clean` leaves the second), each pnpm store (with the pnpm version that prunes it, found through `mise` if needed), `.yarn`, `.gradle`, `.m2`, `.cargo`, `.rustup`, `.nvm`, `.bun`, `go/pkg/mod`, `.cocoapods`, `.minikube`, `.vagrant.d`, Claude Code (old versions and transcripts)… | same + `.conda`, `.nv`, pipenv virtualenvs, `pip --user` packages |
+| **Dev caches** | `.npm` (npm cache and npx packages apart: `npm cache clean` leaves the second), each pnpm store (with the pnpm version that prunes it, found through `mise` if needed), `.yarn`, `.gradle`, `.m2`, `.cargo`, `.rustup`, `.nvm`, `.bun`, `go/pkg/mod`, `.cocoapods`, `.minikube`, `.vagrant.d`, Claude Code (old versions, transcripts and the temporary files of its sessions)… | same + `.conda`, `.nv`, pipenv virtualenvs, `pip --user` packages |
 | **Projects** | Selective cleanup of `node_modules`, `.next`, `.nuxt`, `.svelte-kit`, `.turbo`, `.parcel-cache` and Rust/Maven `target/`. Old builds in the `build/` and `builds/` of Godot, Xcode, Gradle and Flutter projects, one by one. Git activity, dependency restore commands and linked worktrees | same |
 | **Strays** | Single files > 1 GB | same |
 
@@ -253,6 +253,10 @@ The contract is short:
   `.xcarchive`…): a new build may not give you the same signed file. `older 30` picks the
   ones without changes for 30 days. Before deleting, it offers to copy the small files that
   aren't in git (scripts, notes, saved states) to a `kept` folder, and compares each copy.
+- **A Claude Code session that may be running stays.** An idle session has no open files, so
+  hogspot also leaves out any session folder created or changed since the oldest Claude Code
+  still running started. For the rest, it counts the git repositories with uncommitted
+  changes or commits on no remote before you choose.
 - **Folder names stay literal in the project picker.** It passes paths as
   arguments. For cleanup commands interpreted by a shell, the menu checks
   registered paths for double quotes, `$`, backticks and backslashes.
