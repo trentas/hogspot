@@ -2932,6 +2932,16 @@ confirm() {
   fi
 }
 
+# confirm_default <question> — Enter means yes. Only for questions where yes
+# is the choice that loses nothing.
+confirm_default() {
+  local ans
+  printf '  %s [Y/n] ' "$1"
+  read -r ans || return 0
+  case "$ans" in n|N|no|No|NO) return 1 ;; esac
+  return 0
+}
+
 # Biggest items inside a directory (for an item's details)
 inner_top() {
   du -sk "$1"/* "$1"/.[!.]* 2>/dev/null | sort -rn | head -5
@@ -3027,6 +3037,71 @@ enter_project_parent() {
       target) [[ -f Cargo.toml || -f pom.xml ]] ;;
       *) return 1 ;;
     esac
+  fi
+}
+
+# Small files of a build whose content is nowhere in the repository, separated
+# by NUL: a probe script, a saved game, notes. Known build output is skipped.
+# When git can't tell, every one of them counts.
+small_unsaved() {
+  local dir="${1%/*}" files=() file states state i=0
+  while IFS= read -r -d '' file; do
+    # git reads one path per line
+    if [[ "$file" == *$'\n'* ]]; then printf '%s\0' "$file"; else files+=("$file"); fi
+  done < <(find "$1" \( -name .git -o -name .godot -o -name .gradle -o -name node_modules -o -name __pycache__ \
+      -o -name DerivedData -o -name '*.noindex' -o -name SDKExplicitPrecompiledModules -o -name intermediates \
+      -o -name '*.app' -o -name '*.xcarchive' -o -name '*.framework' -o -name '*.xcframework' -o -name '*.dSYM' \
+      -o -name '*.o' -o -name '*.d' -o -name '*.class' -o -name '*.dex' -o -name '*.pcm' \) -prune -o \
+      -type f -size +0 -size -2049 -print0 2>/dev/null)
+  [[ -n "${files[0]:-}" ]] || return 0
+  # Absolute paths: git resolves the relative ones from the root of the repository
+  states=$(printf '%s\n' "${files[@]}" \
+    | as_home_owner git -C "$dir/" hash-object --no-filters --stdin-paths 2>/dev/null \
+    | as_home_owner env GIT_NO_LAZY_FETCH=1 git -C "$dir/" cat-file --batch-check='%(objecttype)' 2>/dev/null)
+  if [[ $(grep -c . <<< "$states") -ne ${#files[@]} ]]; then
+    printf '%s\0' "${files[@]}"
+    return 0
+  fi
+  while IFS= read -r state; do
+    [[ "$state" == blob ]] || printf '%s\0' "${files[i]}"
+    i=$((i + 1))
+  done <<< "$states"
+}
+
+# Copies the small unsaved files of the builds to kept/, next to them, and
+# compares each copy. When anything goes wrong it undoes the copies and fails.
+# keep_small_files <build>...
+keep_small_files() {
+  local build dest file target made=() n=0 failed=""
+  for build in "$@"; do
+    dest="${build%/*}/kept"
+    if [[ -L "$dest" || -e "$dest/${build##*/}" || -L "$dest/${build##*/}" ]]; then
+      printf '  %s✗ %s already exists.%s\n' "$C_RED" "$(tilde "$dest/${build##*/}")" "$C_RESET"
+      return 1
+    fi
+  done
+  for build in "$@"; do
+    dest="${build%/*}/kept/${build##*/}"
+    while IFS= read -r -d '' file; do
+      target="$dest${file#"$build"}"
+      [[ "${made[${#made[@]}-1]:-}" == "$dest" ]] || made+=("$dest")
+      if ! as_home_owner mkdir -p -- "${target%/*}" || ! as_home_owner cp -p -- "$file" "$target" ||
+         ! cmp -s -- "$file" "$target"; then
+        failed="$file"
+        break 2
+      fi
+      n=$((n + 1))
+    done < <(small_unsaved "$build")
+  done
+  if [[ -n "$failed" ]]; then
+    printf '  %s✗ Could not copy %s%s\n' "$C_RED" "$(tilde "$failed")" "$C_RESET"
+    as_home_owner rm -rf -- "${made[@]}"
+    return 1
+  fi
+  [[ $n -gt 0 ]] || return 0
+  printf '  %s✓ Kept %d small file(s) in %s%s\n' "$C_GREEN" "$n" "$(tilde "${made[0]%/*}")" "$C_RESET"
+  if as_home_owner git -C "${made[0]%/*}" check-ignore -q . 2>/dev/null; then
+    note "    git ignores that folder. Move out of it what you want in the repository."
   fi
 }
 
@@ -3218,7 +3293,7 @@ parse_age() {
 }
 
 select_project_folders() {
-  local item="$1" action="${IT_CMD[$1]}" file title ages=() how="1 3-5" packages=""
+  local item="$1" action="${IT_CMD[$1]}" file title ages=() how="1 3-5" packages="" keep="" small size_of
   local paths=() kb path modified line sel i chosen="" available=0 size="size unavailable"
   local parent device devices=" " disks=() expected=0 chosen_paths=() shared refused=0
   file=$(picker_file "$action")
@@ -3289,12 +3364,25 @@ select_project_folders() {
   fi
   [[ $OPEN_KNOWN -eq 1 ]] || \
     out "  ${C_YELLOW}⚠ Couldn't check which folders are in use (lsof is missing or failed). Close what uses them first.${C_RESET}"
+  if [[ "$action" == "$NATIVE_ACTION" ]]; then
+    size_of=(stat -c %s); [[ $OS == macos ]] && size_of=(stat -f %z)
+    small=$(for path in "${chosen_paths[@]}"; do small_unsaved "$path"; done | xargs -0 "${size_of[@]}" 2>/dev/null \
+      | awk '{ bytes += $1 } END { print NR, bytes + 0 }')
+    if [[ ${small% *} -gt 0 ]]; then
+      out "  They hold ${small% *} small file(s) that are not in git ($(human_bytes "${small#* }"))."
+      confirm_default "Copy them to the kept folder next to each build first?" && keep=1
+    fi
+  fi
   [[ -z "$packages" ]] || \
     out "  ${C_YELLOW}⚠ Some of them hold packages or archives. A new build may not give you the same ones.${C_RESET}"
   if [[ "${IT_RISK[item]}" == REVIEW ]]; then
     confirm "${C_RED}Remove the selected folders ($size)? What you delete won't come back.${C_RESET}" "yes" || { note "  Nothing was removed."; return 0; }
   else
     confirm "Remove the selected folders ($size)?" || { note "  Nothing was removed."; return 0; }
+  fi
+  if [[ -n "$keep" ]] && ! keep_small_files "${chosen_paths[@]}"; then
+    note "  Nothing was removed."
+    return 0
   fi
   # The answer may have taken a while
   load_open_files

@@ -251,7 +251,8 @@ The contract is short:
 - **Old game and app builds are your call.** They are **REVIEW**, chosen one by one, with the
   date of the last change and a warning on the ones that hold packages (`.ipa`, `.aab`,
   `.xcarchive`…): a new build may not give you the same signed file. `older 30` picks the
-  ones without changes for 30 days.
+  ones without changes for 30 days. Before deleting, it offers to copy the small files that
+  aren't in git (scripts, notes, saved states) to a `kept` folder, and compares each copy.
 - **Folder names stay literal in the project picker.** It passes paths as
   arguments. For cleanup commands interpreted by a shell, the menu checks
   registered paths for double quotes, `$`, backticks and backslashes.
