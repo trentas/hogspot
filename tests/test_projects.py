@@ -371,6 +371,75 @@ class ProjectsTest(unittest.TestCase):
         # The kept files are not a build
         self.assertNotIn("kept", ask(item, "Enter to go back): "))
 
+    def test_worktrees(self):
+        opened = self.home / "open"
+        opened.write_text("/somewhere\n")
+        self.fake_lsof('sed "s/^/n/" "$HOME/open"\n')
+        origin = self.root / "origin"
+        self.git(self.root, "init", "-q", "-b", "main", origin)
+        (origin / ".gitignore").write_text(".env*\n!.env.example\n.wrangler/\nnode_modules/\n*.db\n")
+        (origin / ".env.example").touch()
+        self.git(origin, "add", ".")
+        self.git(origin, "commit", "-qm", "one")
+        repo = self.src / "repo"
+        self.git(self.root, "clone", "-q", origin, repo)
+        trees = {}
+        for name in ("merged", "unpushed", "changed", "detached", "parked", "data", "locked", "busy", "late"):
+            trees[name] = tree = self.src / "trees" / name
+            detach = name in ("detached", "parked")
+            self.git(repo, "worktree", "add", "-q", *(["--detach"] if detach else ["-b", name]), tree)
+            (tree / "node_modules").mkdir()
+            (tree / "node_modules/x.db").write_bytes(b"x" * (60 << 20))
+        self.git(trees["unpushed"], "commit", "-q", "--allow-empty", "-m", "two")
+        self.git(trees["detached"], "commit", "-q", "--allow-empty", "-m", "lost")
+        (trees["changed"] / "new").touch()
+        (trees["data"] / ".env.local").touch()
+        (trees["data"] / "app/.wrangler/state/v3").mkdir(parents=True)
+        (trees["data"] / "app/.wrangler/state/v3/x.sqlite").touch()
+        self.git(repo, "worktree", "lock", trees["locked"])
+        opened.write_text(f"{trees['busy']}/node_modules/x.db\n")
+
+        result = self.scan("--projects", self.src, "--no-menu")
+        self.assertEqual("", result.stderr)
+        report = result.stdout
+        for name, info in {
+            "merged": ", 0 local change(s), already in origin/main)",
+            "unpushed": ", 0 local change(s), 1 commit(s) on no remote)",
+            "changed": ", 1 local change(s), already in origin/main)",
+        }.items():
+            self.assertRegex(report, rf"Git worktree: {name} \(last commit today" + re.escape(info))
+        for name, problem in {
+            "changed": "It has local changes", "detached": "It has commits on no branch, which would be lost",
+            "data": "It has data that git ignores and would delete: .*\\.env\\.local", "locked": "It is locked",
+            "busy": "It is in use by a running program", "merged": None, "unpushed": None, "parked": None,
+        }.items():
+            command = re.search(rf"Git worktree: {name} .*\n +\u21b3 (.*)", report)[1]
+            self.assertRegex(command, f"^# {problem}" if problem else r"^git -C ")
+            self.assertNotIn("--force", command)
+        self.assertRegex(report, r"ignores and would delete: .*app/\.wrangler/state")
+
+        summary, ask = self.menu("--projects", self.src)
+        self.assertIn("Nothing here for hogspot to run", ask(self.number(summary, "Git worktree: data")))
+        chosen = [self.number(summary, f"Git worktree: {name}") for name in ("merged", "unpushed", "late")]
+        ask(" ".join(chosen), "to confirm: ")
+        (trees["late"] / "new").touch()
+        result = ask("yes")
+        self.assertRegex(result, r"trees/late was kept\. It has local changes")
+        commit = self.git(repo, "rev-parse", "unpushed")
+        self.assertIn(f"The branch unpushed is still at {commit[:9]}", result)
+        self.assertEqual(set(trees) - {"merged", "unpushed"}, {p.name for p in (self.src / "trees").iterdir()})
+
+    @unittest.skipUnless(sys.platform == "darwin", "APFS")
+    def test_apfs_clones_are_discounted(self):
+        path = self.src / "node_modules"
+        path.mkdir()
+        (self.home / "original").write_bytes(os.urandom(20 << 20))
+        (path / "own").write_bytes(os.urandom(12 << 20))
+        subprocess.run(["cp", "-c", self.home / "original", path / "clone"], check=True)
+        summary, ask = self.menu("--projects", self.src)
+        ask(self.number(summary, "node_modules: 1 project"), "Enter to go back): ")
+        self.assertIn("20.0 MB is also used by other files", ask("1", "[y/N] "))
+
     @unittest.skipUnless(shutil.which("lsof"), "needs lsof")
     def test_real_lsof(self):
         path = self.src / "caf\u00e9" / "node_modules"
