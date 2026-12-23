@@ -52,11 +52,38 @@ case "$*" in
   info) ;;
   "system df"*)
     [[ ! -f "$HOME/df-error" ]] || { cat "$HOME/df-error" >&2; exit 1; }
-    case "$*" in *Reclaimable*) echo "1.5GB (50%)" ;; *) echo "TYPE  RECLAIMABLE" ;; esac ;;
+    case "$*" in
+      *" -v "*) tr '|' '\\037' < "$HOME/docker-data" ;;
+      *Reclaimable*) cat "$HOME/docker-df" ;;
+      *) echo "TYPE  RECLAIMABLE" ;;
+    esac ;;
   "ps -a --filter status=dead"*) [[ ! -f "$HOME/dead" ]] || cat "$HOME/dead" ;;
-  *) exit 2 ;;
+  "image inspect --format {{json .Identity}} "*) [[ -f "$HOME/identity" ]] && cat "$HOME/identity" ;;
+  "image inspect --format {{len .RepoDigests}} "*) printf '1\\n1\\n' ;;
+  "volume inspect "*) echo "app_db 2026-11-12T16:16:11-03:00" ;;
+  "builder prune -af"|"image prune "*|"rm -v "*|"volume rm "*)
+    echo "$*" >> "$HOME/ran"
+    [[ ! -f "$HOME/after" ]] || { cat "$HOME/after" > "$HOME/docker-df"; } ;;
+  *) echo "unexpected: $*" >> "$HOME/ran"; exit 2 ;;
 esac
 """
+DOCKER_DF = """Images|3GB (50%)
+Containers|300MB (50%)
+Local Volumes|900MB (50%)
+Build Cache|2GB
+"""
+DOCKER_DATA = """I|sha256:aaa|<none>|0|100MB|
+I|sha256:bbb|app-api|0|1GB|
+I|sha256:ccc|postgres|0|1GB|
+I|sha256:ddd|postgres|1|1GB|
+C|0123456789abcdef|exited|200MB|a=b,org.testcontainers=true,c=d|
+C|1123456789abcdef|running|200MB|org.testcontainers=true|
+C|2123456789abcdef|exited|100MB|com.docker.compose.project=app|
+V|app_db|0|800MB|x=y,com.docker.compose.project=app|
+V|in_use|1|800MB||
+V|$(touch pwned)|0|800MB||
+"""
+PULL, BUILD = '{"Pull":[{"Repository":"docker.io/x"}]}\n', '{"Build":[{"Ref":"x"}]}\n'
 FREE_KB = 20_000_000
 
 
@@ -407,14 +434,75 @@ echo; echo "==> finished dry run: 5 candidates (disk space saved: 1.25 GiB)"
         self.assertRegex(report, r"1\.2 GB  pacman cache: old package versions\n +↳ sudo paccache -rk1")
         self.assertRegex(report, r"1\.8 GB  pacman cache: latest version of each package")
 
-    def test_docker_df_that_fails_is_reported(self):
+    def docker(self):
         self.tool("docker", DOCKER)
+        (self.home / "docker-df").write_text(DOCKER_DF)
+        (self.home / "docker-data").write_text(DOCKER_DATA)
+        (self.home / "identity").write_text(BUILD + PULL)
+
+    def test_docker_items(self):
+        self.docker()
         report = self.scan()
-        self.assertIn("Docker (reclaimable images/containers/volumes)", report)
+        items = {d: (float(mb), c) for mb, d, c in re.findall(r"\d+\. +([\d.]+) [MG]B  (Docker.*)\n +\u21b3 (.*)", report)}
+        self.assertEqual({
+            "Docker: build cache": "docker builder prune -af",
+            "Docker: 1 untagged image(s)": "docker image prune -f",
+            "Docker: 1 stopped test container(s)": "docker rm -v 0123456789ab  # left by Testcontainers; their anonymous volumes go too",
+            "Docker: 2 image(s) without a container, 1 built here":
+                "docker image prune -af  # the ones built here can't be downloaded again",
+            "Docker: other stopped containers":
+                "# what they wrote outside a volume is lost with them. See: docker ps -a -s, then docker rm <container>",
+            "Docker volume app_db (project app, created 2026-11-12)": "docker volume rm app_db  # it may be the only copy of a database",
+        }, {name: command for name, (_, command) in items.items()})
+        self.assertNotIn("--volumes", self.scan("--full"))
+        self.assertNotIn("pwned", report)
+        risk = {name: re.findall(r"^  (SAFE|MODERATE|REVIEW) \u2014", report[:report.index(name)], re.M)[-1] for name in items}
+        self.assertEqual(["SAFE", "SAFE", "MODERATE", "REVIEW", "REVIEW", "REVIEW"], [
+            risk[next(n for n in items if text in n)] for text in
+            ("build cache", "untagged", "test container", "without a container", "other stopped", "volume app_db")])
+        # Pulled images come back; without the field of Docker 29, the digests tell
+        for identity in (PULL * 2, None):
+            (self.home / "identity").unlink()
+            if identity:
+                (self.home / "identity").write_text(identity)
+            else:
+                (self.home / "identity").mkdir()
+            report = self.scan()
+            self.assertIn("Docker: 2 image(s) without a container\n", report)
+            self.assertIn("they are downloaded again when needed", report)
+
+    def test_docker_cleanup_runs_only_what_was_chosen(self):
+        self.docker()
+        ran = self.home / "ran"
+        summary, ask = self.menu()
+        ask("a", "[y/N] ")
+        ask("y")
+        self.assertEqual("builder prune -af\nimage prune -f\n", ran.read_text())
+        ran.unlink()
+        # Once the test container is gone, so can its image
+        (self.home / "after").write_text(DOCKER_DF.replace("Images|3GB", "Images|5GB"))
+        (self.home / "docker-data").write_text(DOCKER_DATA.replace("|<none>|0|", "|<none>|1|").replace("ddd|postgres|1", "ddd|postgres|0")
+                                               .replace("C|0123456789abcdef|exited", "C|0123456789abcdef|removed"))
+        ask(self.number(summary, "stopped test container"), "[y/N] ")
+        result = ask("y")
+        if sys.platform == "darwin":
+            self.assertIn("Docker keeps its data in a disk image", result)
+            self.assertNotIn("Expected", result)
+        self.assertEqual("rm -v 0123456789ab\n", ran.read_text())
+        self.assertRegex(ask("l"), r"4\.7 GB  Docker: 3 image\(s\) without a container")
+        ran.unlink()
+        ask(self.number(summary, "Docker volume app_db"), "to confirm: ")
+        ask("yes")
+        self.assertEqual("volume rm app_db\n", ran.read_text())
+
+    def test_docker_df_that_fails_is_reported(self):
+        self.docker()
+        report = self.scan()
+        self.assertIn("Docker: build cache", report)
         self.assertNotIn("wasn't measured", report)
         (self.home / "df-error").write_text("\nError response from daemon: rw layer snapshot not found\n")
         report = self.scan()
-        self.assertNotIn("Docker (reclaimable", report)
+        self.assertNotIn("Docker: build cache", report)
         self.assertIn("'docker system df' failed (Error response from daemon: rw layer snapshot not found)", report)
         self.assertNotIn("docker rm -f", report)
         (self.home / "dead").write_text("87a5e52bc9df\tconfident_galileo\nc53d561dbfa7\tzealous_lumiere\n")

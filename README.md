@@ -261,6 +261,10 @@ The contract is short:
   branch, a lock, a program using it or ignored data (`.env`, `.wrangler/state`, SQLite files)
   turn it into a *manual* item that says why. It never uses `--force`, and confirms afterwards
   that the branch is where it was.
+- **Docker goes piece by piece.** Build cache, untagged images, stopped test containers and
+  images without a container are separate items, each with its own risk. Images built on this
+  machine make theirs **REVIEW**. Each volume is an item of its own, and no other command
+  touches volumes you named.
 - **Folder names stay literal in the project picker.** It passes paths as
   arguments. For cleanup commands interpreted by a shell, the menu checks
   registered paths for double quotes, `$`, backticks and backslashes.
