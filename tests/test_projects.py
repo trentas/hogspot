@@ -24,7 +24,7 @@ class ProjectsTest(unittest.TestCase):
         self.src = self.root / "projects outside home"
         self.src.mkdir()
         self.env = {
-            **os.environ, "HOME": str(self.home), "LC_ALL": "C", "SUDO_USER": "",
+            **os.environ, "HOME": str(self.home), "LC_ALL": "C", "SUDO_USER": "", "CLAUDE_CODE_TMPDIR": "/nonexistent",
             "XDG_CACHE_HOME": str(self.home / ".cache"),
             "XDG_DATA_HOME": str(self.home / ".local/share"),
         }

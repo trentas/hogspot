@@ -81,7 +81,7 @@ class ToolsTest(unittest.TestCase):
         self.tool("stat", STAT.replace("REAL", shutil.which("stat")))
         (self.home / "free-kb").write_text(str(FREE_KB))
         self.env = {
-            **os.environ, "HOME": str(self.home), "LC_ALL": "C", "SUDO_USER": "", "PATH": str(self.bins),
+            **os.environ, "HOME": str(self.home), "LC_ALL": "C", "SUDO_USER": "", "CLAUDE_CODE_TMPDIR": "/nonexistent", "PATH": str(self.bins),
             "XDG_CACHE_HOME": str(self.home / ".cache"),
             "XDG_DATA_HOME": str(self.home / ".local/share"),
         }
@@ -115,10 +115,10 @@ class ToolsTest(unittest.TestCase):
         return subprocess.run([*as_root, SCRIPT, "--no-color", "--no-menu", *args], env=self.env, cwd=self.root,
                               text=True, capture_output=True, check=True, timeout=60).stdout
 
-    def menu(self):
+    def menu(self, *args):
         """Opens the menu and returns (summary, ask), where ask(answer, prompt) gives the output up to prompt."""
         master, slave = pty.openpty()
-        proc = subprocess.Popen([SCRIPT, "--quick", "--no-color"], env=self.env, cwd=self.root,
+        proc = subprocess.Popen([SCRIPT, "--no-color", *(args or ["--quick"])], env=self.env, cwd=self.root,
                                 stdin=slave, stdout=slave, stderr=slave)
         os.close(slave)
         self.addCleanup(os.close, master)
@@ -456,6 +456,116 @@ echo; echo "==> finished dry run: 5 candidates (disk space saved: 1.25 GiB)"
             self.assertIn(f"{self.home}/{name}/huge.img", report)
         # Asked for by name, a folder inside a mount is still scanned
         self.assertIn("node_modules: 1 project folder(s)", full("--projects", self.home / "OrbStack/app"))
+
+    def test_claude_code_session_files(self):
+        for name in ("git", "du", "ln"):
+            (self.bins / name).symlink_to(shutil.which(name))
+        real = shutil.which("ps") or "false"
+        # ps lists what $HOME/ps says; ps -p asks about a process of the registry
+        self.tool("ps", f'#!/bin/bash\n[[ "$1" != -p ]] || {{ [[ "$2" == 4242 ]]; exit; }}\ncat "$HOME/ps"; exit 0\n# {real}\n')
+        self.tool("lsof", '#!/bin/bash\n[[ -f "$HOME/open" ]] || exit 1\necho n/somewhere; sed "s/^/n/" "$HOME/open"\n')
+        self.tool("stat", '#!/bin/bash\n[[ "$1 $2" != "-c %W" ]] || { cat "$HOME/born" 2>/dev/null || echo 0; exit; }\n'
+                  f'[[ "$1 $2" != "-f %B" ]] || {{ cat "$HOME/born"; exit; }}\nexec {shutil.which("stat")} "$@"\n')
+        (self.home / "open").touch()
+        temp = self.root / "temp"
+        root = temp / f"claude-{os.geteuid()}"
+        self.env.update(CLAUDE_CODE_TMPDIR=str(temp), CLAUDE_CODE_SESSION_ID="")
+        ids = {name: f"{i}a9178cb-b0e8-4185-bb54-b28a3df8d974" for i, name in enumerate(("mine", "open", "resumed", "saved"))}
+        work, busy, linked = root / "s/111", root / "s/222", root / "s/333"
+        saved = root / "-src-app" / ids["saved"]
+        paths = [work, busy, linked, *(root / "-src-app" / i for i in ids.values())]
+        two_days = time.time() - 2 * 86400
+        for path in paths:
+            path.mkdir(parents=True)
+            (path / "data").write_bytes(bytes(11 << 20))
+        (root / "s/not-a-session").mkdir()
+        (root / "s/not-a-session/data").write_bytes(bytes(11 << 20))
+
+        def git(repo, *args):
+            subprocess.run([shutil.which("git"), "-C", repo, "-c", "user.name=T", "-c", "user.email=t@localhost",
+                            "-c", "commit.gpgsign=false", *args], env=self.env, check=True, capture_output=True)
+        origin = self.home / "origin"
+        origin.mkdir()
+        git(origin, "init", "-q")
+        git(origin, "commit", "-q", "--allow-empty", "-m", "one")
+        for name in ("clean", "dirty", "ahead"):
+            git(self.home, "clone", "-q", origin, work / name)
+        (work / "dirty/new").touch()
+        git(work / "ahead", "commit", "-q", "--allow-empty", "-m", "two")
+        git(self.home, "clone", "-q", origin, saved / "clean")
+        git(origin, "worktree", "add", "-q", "-b", "side", linked / "tree")
+        registry = self.home / ".claude-work/sessions"
+        registry.mkdir(parents=True)
+        (registry / "4242.json").write_text('{"pid":4242,"sessionId":"%s"}' % ids["open"])
+        (registry / "4343.json").write_text('{"pid":4343,"sessionId":"%s"}' % ids["resumed"])
+        for file in root.rglob("*"):
+            os.utime(file, (two_days, two_days), follow_symlinks=False)
+        (self.home / "born").write_text(str(int(two_days)))
+        uid = os.geteuid()
+        (self.home / "ps").write_text(f"{uid} 01:00:00 /usr/bin/claude-helper\n{uid} 03-00:00:00 bash\n")
+        self.env["CLAUDE_CODE_SESSION_ID"] = ids["mine"]
+        (self.home / "open").write_text(f"{busy}/data\n")
+
+        summary, ask = self.menu("--full")
+        self.assertIn("Claude Code temporary files: 7 session(s)", summary)
+        self.assertNotIn("not-a-session", summary)
+        item = self.number(summary, "Claude Code temporary files")
+        rows = ask(item, "Enter to go back): ")
+        kept = dict(re.findall(r"-  .*?(\S+)\n +Kept: (.*)", rows))
+        self.assertEqual({str(busy): "in use by a running program",
+                          str(root / "-src-app" / ids["mine"]): "hogspot is running in this session",
+                          str(root / "-src-app" / ids["open"]): "the session is open"},
+                         {k.replace("~", str(self.home)): v for k, v in kept.items()})
+        self.assertRegex(rows, r"s/111\n +Git: 3 repositories, 1 with uncommitted changes, 1 with commits on no remote")
+        self.assertRegex(rows, ids["saved"] + r"\n +Git: 1 repositories, nothing unsaved")
+        self.assertIn(time.strftime("%Y-%m-%d", time.localtime(two_days)), rows)
+        ask("")
+        # A Claude Code older than the folders may own them, unless it is somebody else's
+        (self.home / "ps").write_text(f"{uid + 1} 03-00:00:00 claude\n")
+        self.assertEqual(3, ask(item, "Enter to go back): ").count("Kept:"))
+        ask("")
+        (self.home / "ps").write_text(f"{uid} 03-00:00:00 claude\n")
+        self.assertEqual(4, ask(item).count("Kept: may belong to a Claude Code that is still running"))
+        # A newer one doesn't, until something changes in there
+        (self.home / "ps").write_text(f"{uid} 01:00:00 claude\n")
+        os.utime(saved / "data")
+        self.assertEqual(1, ask(item, "Enter to go back): ").count("Kept: may belong"))
+        ask("")
+        # Nobody knows
+        (self.home / "open").unlink()
+        self.assertEqual(7, ask(item).count("Kept: couldn't check whether it is in use"))
+        (self.home / "open").touch()
+        (self.home / "ps").write_text("")
+        self.assertIn("Kept: couldn't check whether Claude Code is running", ask(item))
+
+        (self.home / "ps").write_text(f"{uid} 01:00:00 claude\n")
+        (linked / "tree/new").touch()
+        os.utime(linked / "tree/new", (two_days, two_days))
+        rows = ask(item, "Enter to go back): ")
+        self.assertIn("Claude Code is running", ask(self.number(rows, "s/333"), "to confirm: "))
+        self.assertIn("git refused to remove a worktree in it", ask("yes"))
+        self.assertTrue((linked / "data").exists())
+        (linked / "tree/new").unlink()
+        os.utime(linked / "tree", (two_days, two_days))
+        rows = ask(item, "Enter to go back): ")
+        ask(f"{self.number(rows, 's/333')} {self.number(rows, 's/111')}", "to confirm: ")
+        self.assertIn("5 session(s)", ask("yes"))
+        self.assertFalse(linked.exists() or work.exists())
+        self.assertNotIn("tree", subprocess.check_output(["git", "-C", origin, "worktree", "list"], env=self.env, text=True))
+        subprocess.run(["git", "-C", origin, "rev-parse", "-q", "--verify", "side"], env=self.env, check=True, capture_output=True)
+
+    def test_claude_code_folder_of_someone_else_is_ignored(self):
+        (self.bins / "du").symlink_to(shutil.which("du"))
+        temp = self.root / "temp"
+        real = self.root / "elsewhere/s/111"
+        real.mkdir(parents=True)
+        (real / "data").write_bytes(bytes(11 << 20))
+        temp.mkdir()
+        (temp / f"claude-{os.geteuid()}").symlink_to(self.root / "elsewhere")
+        self.env["CLAUDE_CODE_TMPDIR"] = str(temp)
+        report = subprocess.run([SCRIPT, "--no-color", "--no-menu", "--full"], env=self.env, cwd=self.root,
+                                text=True, capture_output=True, check=True, timeout=60).stdout
+        self.assertNotIn("s/111", report)
 
 
 if __name__ == "__main__":
