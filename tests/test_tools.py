@@ -1,4 +1,5 @@
 """Cleanup commands whose tool is missing, broken or versioned, or that free less than expected. Run with python3 tests/test_tools.py."""
+import datetime
 import json
 import os
 import plistlib
@@ -805,6 +806,94 @@ esac
         self.assertRegex(report, r"8\.0 GB  iOS-26-5\n +3\.0 GB  watchOS-27-2\n")
         self.assertRegex(report, r"11\.0 GB  Simulator runtimes\n")
         self.assertNotIn("CoreSimulator/Volumes", report)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS")
+    def test_xcode_archives_keep_their_dsyms(self):
+        for name in ("du", "git", "rm", "cp", "mkdir", "diff", "cmp", "plutil"):
+            (self.bins / name).unlink(missing_ok=True)
+            (self.bins / name).symlink_to(shutil.which(name))
+        self.tool("lsof", '#!/bin/bash\necho n/somewhere\n')
+        # The UUID is the content of a file; "corrupt" changes the one of the copies
+        self.tool("xcrun", """#!/bin/bash
+[[ "$1 $2" != "-f dwarfdump" ]] || exit 0
+[[ "$*" != "simctl runtime list -j" ]] || exec cat "$HOME/runtimes"
+[[ "$1 $2" == "dwarfdump --uuid" ]] || exit 1
+shift 2
+for path do
+  file="$path"; [[ ! -d "$path" ]] || file="$path/uuid"
+  id=$(head -c 6 "$file")
+  [[ "$path" != *.dSYMs/* || ! -f "$HOME/corrupt" ]] || id=OTHER
+  echo "UUID: $id (arm64) $path"
+done
+""")
+        # With one runtime, the real ones of this machine aren't measured
+        (self.home / "runtimes").write_text(json.dumps({"0F91B599-AB82-4DDD-9EC9-F0F7A7070578": {
+            "path": "/x", "sizeBytes": 1, "runtimeIdentifier": "x"}}, indent=2))
+        xcode, project = self.home / "Library/Developer/Xcode/Archives", self.root / "src"
+
+        def archive(path, app, day, version, uuid="UUID-1", symbols="UUID-1"):
+            product = path / "Products/Applications/Demo.app"
+            product.mkdir(parents=True)
+            (path / "Info.plist").write_bytes(plistlib.dumps({
+                "CreationDate": datetime.datetime(2026, 1, day), "ApplicationProperties": {
+                    "ApplicationPath": "Applications/Demo.app", "CFBundleIdentifier": app,
+                    "CFBundleShortVersionString": version, "CFBundleVersion": str(day)}}))
+            (product / "Info.plist").write_bytes(plistlib.dumps({"CFBundleExecutable": "Demo"}))
+            (product / "Demo").write_bytes(uuid.encode() + bytes(60 << 20))
+            if symbols:
+                (path / "dSYMs/Demo.app.dSYM").mkdir(parents=True)
+                (path / "dSYMs/Demo.app.dSYM/uuid").write_bytes(symbols.encode() + bytes(1 << 20))
+            return path
+        one = [archive(xcode / f"2026-01-0{day}/Demo {day}.xcarchive", "com.example.one", day, f"1.{day}") for day in (1, 2, 3, 4)]
+        nosyms = archive(xcode / "nosyms.xcarchive", "com.example.two", 1, "1", symbols=None)
+        wrong = archive(xcode / "wrong.xcarchive", "com.example.two", 2, "2", symbols="UUID-2")
+        archive(xcode / "newest.xcarchive", "com.example.two", 3, "3")
+        archive(xcode / "only.xcarchive", "com.example.three", 1, "1")
+
+        report = self.scan("--full")
+        self.assertRegex(report, r"180\.0 MB  com\.example\.one: 3 older archive\(s\), without counting the dSYMs  \(newest: 1\.4 \(4\), 2026-01-04\)")
+        self.assertRegex(report, r"240\.\d MB  Xcode archives: keep only the dSYMs of 4")
+        self.assertRegex(report, r"24\d\.\d MB  Xcode/Archives: the rest")
+        self.assertNotIn("com.example.three", report)
+
+        summary, ask = self.menu()
+        item = self.number(summary, "Xcode archives")
+        rows = ask(item, "Enter to go back): ")
+        self.assertRegex(rows, r"-  +2026-01-04  1\.4 \(4\)  the newest: stays whole")
+        self.assertRegex(rows, r"-  +2026-01-01  1 \(1\)  has no dSYMs")
+        self.assertIn("No app has more than that", ask("keep 9", "Enter to go back): "))
+        # A copy that doesn't match cancels the deletion and leaves nothing behind
+        ask("keep 3", "to confirm: ")
+        (self.home / "corrupt").touch()
+        self.assertIn("Demo 1.xcarchive was kept: the copy of the dSYMs does not match", ask("yes"))
+        self.assertEqual(["Demo 1.xcarchive"], [p.name for p in one[0].parent.iterdir()])
+        self.assertTrue((one[0] / "Products/Applications/Demo.app/Demo").exists())
+        (self.home / "corrupt").unlink()
+        # Neither do dSYMs of another build, nor a destination that exists
+        kept = one[1].with_suffix(".dSYMs")
+        kept.mkdir()
+        rows = ask(item, "Enter to go back): ")
+        ask("1-4", "to confirm: ")
+        result = ask("yes")
+        self.assertIn("wrong.xcarchive was kept: its dSYMs are not the ones of the app", result)
+        self.assertRegex(result, r"Demo 2\.xcarchive was kept: .*Demo 2\.dSYMs already exists")
+        self.assertRegex(result, r"Remaining: Xcode archives: keep only the dSYMs of 2 \(120\.\d MB\)")
+        self.assertEqual([], list(kept.iterdir()))
+        for path in (one[0], one[2]):
+            self.assertFalse(path.exists())
+            copy = path.with_suffix(".dSYMs")
+            self.assertEqual({"dSYMs", "Info.plist"}, {p.name for p in copy.iterdir()})
+            self.assertEqual(b"UUID-1", (copy / "dSYMs/Demo.app.dSYM/uuid").read_bytes()[:6])
+        self.assertTrue(all(path.exists() for path in (one[1], one[3], nosyms, wrong)))
+
+        # The ones in projects are found too
+        archive(project / "out/a.xcarchive", "com.example.one", 1, "0.1")
+        archive(project / "out/b.xcarchive", "com.example.one", 5, "2")
+        report = subprocess.run([self.script, "--no-color", "--no-menu", "--projects", project], env=self.env, cwd=self.root,
+                                text=True, capture_output=True, check=True, timeout=60)
+        self.assertEqual("", report.stderr)
+        self.assertIn("Xcode archives: keep only the dSYMs of 1", report.stdout)
+        self.assertNotIn("the rest", report.stdout)
 
 
 if __name__ == "__main__":

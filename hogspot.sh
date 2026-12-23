@@ -220,6 +220,8 @@ NODE_MODULES_FILE=$(mktemp)  # scan sizes and paths, largest first
 BUILDS_FILE=$(mktemp)
 NATIVE_FILE=$(mktemp)
 SESSIONS_FILE=$(mktemp)
+DERIVED_FILE=$(mktemp)
+ARCHIVES_FILE=$(mktemp)  # the scan leaves paths here, and section_archives the rows
 HOME_DU=$(mktemp)        # what each folder of $HOME takes up, and what du couldn't read
 HOME_DU_ERRORS=$(mktemp)
 OPEN_FILE=$(mktemp)    # files that running programs have open
@@ -227,10 +229,13 @@ NODE_MODULES_ACTION='# Choose project folders in the interactive menu. For manua
 BUILDS_ACTION='# Choose build folders in the interactive menu. The next build regenerates them.'
 NATIVE_ACTION='# Choose old builds in the interactive menu. They may hold signed packages that a new build does not reproduce.'
 SESSIONS_ACTION='# Choose Claude Code sessions in the interactive menu. Their temporary files may hold work that was not saved anywhere else.'
+DERIVED_ACTION='# Choose DerivedData folders in the interactive menu. The next build takes longer, and the apps built there are lost.'
+# Not in PICKERS: part of each archive stays, so it has a menu of its own
+ARCHIVES_ACTION='# Choose Xcode archives in the interactive menu. Only their dSYMs stay: they cannot be exported or submitted again.'
 
 # The groups of folders the menu lets you choose from, in the order in which
 # they are charged for the hard links they share.
-PICKERS=("$BUILDS_ACTION" "$NATIVE_ACTION" "$SESSIONS_ACTION" "$NODE_MODULES_ACTION")
+PICKERS=("$BUILDS_ACTION" "$DERIVED_ACTION" "$NATIVE_ACTION" "$SESSIONS_ACTION" "$NODE_MODULES_ACTION")
 
 is_project_action() {
   [[ "$1" == "# Choose "*" in the interactive menu."* ]]
@@ -243,12 +248,13 @@ picker_file() {
     "$BUILDS_ACTION") echo "$BUILDS_FILE" ;;
     "$NATIVE_ACTION") echo "$NATIVE_FILE" ;;
     "$SESSIONS_ACTION") echo "$SESSIONS_FILE" ;;
+    "$DERIVED_ACTION") echo "$DERIVED_FILE" ;;
   esac
 }
 
 picker_risk() {
   case "$1" in
-    "$NODE_MODULES_ACTION") echo MODERATE ;;
+    "$NODE_MODULES_ACTION"|"$DERIVED_ACTION") echo MODERATE ;;
     "$BUILDS_ACTION") echo SAFE ;;
     *) echo REVIEW ;;
   esac
@@ -261,6 +267,8 @@ picker_desc() {
     "$BUILDS_ACTION") echo "Build artifacts: $2 project folder(s)" ;;
     "$NATIVE_ACTION") echo "Game and native builds: $2 item(s) in build folders" ;;
     "$SESSIONS_ACTION") echo "Claude Code temporary files: $2 session(s)" ;;
+    "$DERIVED_ACTION") echo "DerivedData in projects: $2 folder(s)" ;;
+    "$ARCHIVES_ACTION") echo "Xcode archives: keep only the dSYMs of $2" ;;
   esac
 }
 
@@ -551,7 +559,7 @@ dead_containers() {
 cleanup() {
   [[ -t 2 ]] && printf '\r\033[K' >&2
   rm -f "$OPPS_FILE" "$BLIND_FILE" "$FULL_OUT" "$NODE_MODULES_FILE" "$BUILDS_FILE" "$NATIVE_FILE" "$SESSIONS_FILE" "$OPEN_FILE" \
-    "$HOME_DU" "$HOME_DU_ERRORS"
+    "$DERIVED_FILE" "$ARCHIVES_FILE" "$HOME_DU" "$HOME_DU_ERRORS"
   return 0
 }
 trap cleanup EXIT
@@ -992,6 +1000,12 @@ date_of() {
   if [[ $OS == macos ]]; then date -r "$1" +%F; else date -d "@$1" +%F; fi
 }
 
+# Is this the output of 'xcodebuild -derivedDataPath'? The name can be any:
+# what Xcode writes in it is what tells.
+is_derived_data() {
+  [[ -d "$1/Build" && -d "$1/ModuleCache.noindex" && ! -L "$1" ]] && grep -qa WorkspacePath "$1/info.plist" 2>/dev/null
+}
+
 # A single pass over the scan root looking for project junk: node_modules, build
 # artifacts and git worktrees. Skips the hidden folders at the top of the
 # home (tool caches have their own section, and the global node_modules of
@@ -999,7 +1013,7 @@ date_of() {
 # Worktrees count whole as REVIEW; what is inside them is not counted
 # again in the node_modules/builds totals.
 scan_projects() {
-  local list="" p gitdir wts="" nm_list="" art_list="" native="" kb wt main ct days info now wt_cmd problem
+  local list="" p gitdir wts="" nm_list="" art_list="" native="" derived="" kb wt main ct days info now wt_cmd problem
   local n count bytes file action home_prune=()
   [[ -n "$PROJECT_PHYSICAL_ROOT" ]] || { register_blind "Projects: cannot open the scan root"; return; }
   if [[ $PROJECTS_ONLY -eq 0 || "$PROJECT_PHYSICAL_ROOT" == "$(cd -P -- "$HOME" && pwd -P)" ]]; then
@@ -1018,6 +1032,8 @@ scan_projects() {
       # Submodules point to .git/modules, linked worktrees to .git/worktrees.
       gitdir=$(sed -n 's/^gitdir: //p' "$p" 2>/dev/null)
       [[ "$gitdir" == */worktrees/* && "${p%/*}" != "$PROJECT_ROOT" ]] && wts+="${p%/*}"$'\n'
+    elif [[ "${p##*/}" == info.plist ]]; then
+      [[ "${p%/*}" != "${PROJECT_ROOT%/}" ]] && is_derived_data "${p%/*}" && derived+="${p%/*}"$'\n'
     else
       list+="$p"$'\n'
     fi
@@ -1025,16 +1041,19 @@ scan_projects() {
       \( ${home_prune[@]+"${home_prune[@]}"} ${MOUNT_PRUNE[@]+"${MOUNT_PRUNE[@]}"} \( -name .git -type d \) \) -prune -o \
       \( -type d \( -name node_modules -o -name .next -o -name .nuxt -o -name .svelte-kit \
                    -o -name .turbo -o -name .parcel-cache -o -name target \) -prune -print0 \) -o \
+      \( -type d -name '*.xcarchive' -prune -print0 \) -o \
+      \( -type f -name info.plist -print0 \) -o \
       \( -type d \( -name build -o -name builds \) -print0 \) -o \
       \( -type f -name .git -print0 \) 2>/dev/null)
 
   while IFS= read -r p; do
     [[ -n "$p" ]] || continue
     # find lists a folder before what is in it
-    under_any "$p" "$wts" || under_any "$p" "$native" && continue
+    under_any "$p" "$wts" || under_any "$p" "$native" || under_any "$p" "$derived" && continue
     case "${p##*/}" in
       build|builds) native_project "${p%/*}" && native+="$p"$'\n' ;;
       node_modules) nm_list+="$p"$'\n' ;;
+      *.xcarchive) printf '%s\n' "$p" >> "$ARCHIVES_FILE" ;;
       target)  # Rust/Maven builds only; 'target' is too common a name
         [[ -f "$(dirname "$p")/Cargo.toml" || -f "$(dirname "$p")/pom.xml" ]] && art_list+="$p"$'\n' ;;
       *) art_list+="$p"$'\n' ;;
@@ -1043,6 +1062,9 @@ scan_projects() {
 
   rank_project_dirs "$NODE_MODULES_FILE" <<< "$nm_list"
   rank_project_dirs "$BUILDS_FILE" <<< "$art_list"
+  while IFS= read -r p; do
+    [[ -z "$p" ]] || under_any "$p" "$wts" || under_any "$p" "$native" || printf '%s\n' "$p"
+  done <<< "$derived" | rank_project_dirs "$DERIVED_FILE"
   native_builds "$wts" <<< "$native" > "$NATIVE_FILE"
   [[ -s "$NODE_MODULES_FILE" ]] || note "  No project node_modules found."
   while IFS=$'\t' read -r n count bytes; do
@@ -2222,8 +2244,6 @@ if [[ -d "$HOME/Library/Developer" ]]; then
       case "$sub" in
         Xcode/DerivedData)
           risk=SAFE;     cmd='rm -rf "$HOME/Library/Developer/Xcode/DerivedData"/*' ;;
-        Xcode/Archives)
-          risk=REVIEW;   cmd='# Xcode → Window → Organizer → delete old archives' ;;
         Xcode/iOS\ DeviceSupport|Xcode/macOS\ DeviceSupport)
           risk=MODERATE; cmd='# symbols regenerate when the device reconnects; old versions are fine to delete' ;;
         CoreSimulator/Devices)
@@ -2235,7 +2255,8 @@ if [[ -d "$HOME/Library/Developer" ]]; then
         *)
           risk=REVIEW;   cmd="# review manually: $p" ;;
       esac
-      register_opp "${bs:-0}" "$risk" "$p" "Xcode/$sub" "$cmd"
+      # section_archives registers the archives
+      [[ "$sub" == Xcode/Archives ]] || register_opp "${bs:-0}" "$risk" "$p" "Xcode/$sub" "$cmd"
     fi
   done
 
@@ -2377,6 +2398,61 @@ if [[ -d "$HOME/Library/Developer" ]]; then
   out "    ${C_BOLD}xcrun simctl runtime delete --notUsedSinceDays 30${C_RESET}     ${C_DIM}# runtimes idle for 30+ days${C_RESET}"
 fi
 
+}
+
+archive_info() { plutil -extract "$2" raw "$1/Info.plist" 2>/dev/null; }
+
+# Archives (paths on stdin) as rows with: KB that go when only the dSYMs stay,
+# what to do (newest, nosyms or ok), app, date, version and path. Grouped by
+# app, the newest first. Without an app or a date, an archive has no row.
+archive_rows() {
+  local path app date all syms state
+  while IFS= read -r path; do
+    [[ -d "$path" && ! -L "$path" && "$path" != *[[:cntrl:]]* ]] || continue
+    app=$(archive_info "$path" ApplicationProperties.CFBundleIdentifier) || continue
+    date=$(archive_info "$path" CreationDate) || continue
+    all=$(du -sk "$path" 2>/dev/null | cut -f1)
+    syms=$(du -sk "$path/dSYMs" 2>/dev/null | cut -f1)
+    state=ok
+    [[ -n "$(find "$path/dSYMs" -maxdepth 1 -name '*.dSYM' 2>/dev/null | sed -n 1p)" ]] || state=nosyms
+    printf '%s\t%s\t%s\t%s\t%s (%s)\t%s\n' "$((${all:-0} - ${syms:-0}))" "$state" "$app" "$date" \
+      "$(archive_info "$path" ApplicationProperties.CFBundleShortVersionString)" \
+      "$(archive_info "$path" ApplicationProperties.CFBundleVersion)" "$path"
+  done | sort -t$'\t' -k3,3 -k4,4r | awk -F'\t' -v OFS='\t' '!seen[$3]++ { $2 = "newest" } { print }'
+}
+
+# "<how many> <KB>" of the rows that can go, in the whole file or below a folder
+archives_total() {
+  DIR="${1:-}/" awk -F'\t' '$2 == "ok" && index($6, ENVIRON["DIR"]) == 1 { n++; s += $1 } END { print n + 0, s + 0 }' "$ARCHIVES_FILE"
+}
+
+# section_if body: Xcode's own archives and the ones the project scan found
+section_archives() {
+  local dir="$HOME/Library/Developer/Xcode/Archives" list app count kb newest rest=0
+  list=$(cat "$ARCHIVES_FILE")
+  if [[ $PROJECTS_ONLY -eq 0 && -d "$dir" ]]; then
+    list+=$'\n'"$(find "$dir" -name '*.xcarchive' -prune -print 2>/dev/null)"
+    rest=$(du -sk "$dir" 2>/dev/null | cut -f1)
+  fi
+  : > "$ARCHIVES_FILE"
+  if command -v plutil >/dev/null 2>&1 && xcrun -f dwarfdump >/dev/null 2>&1; then
+    archive_rows <<< "$list" > "$ARCHIVES_FILE"
+  fi
+  while IFS=$'\t' read -r app count newest kb; do
+    printf '  %8s  %s: %d older archive(s), without counting the dSYMs  %s(newest: %s)%s\n' \
+      "$(human_bytes $((kb * 1024)))" "$app" "$count" "$C_DIM" "$newest" "$C_RESET"
+  done < <(awk -F'\t' -v OFS='\t' '
+    $2 == "newest" { newest[$3] = $5 ", " substr($4, 1, 10) } $2 == "ok" { n[$3]++; s[$3] += $1 }
+    END { for (app in n) print app, n[app], newest[app], s[app] }' "$ARCHIVES_FILE" | sort -t$'\t' -k4,4rn)
+  read -r count kb <<< "$(archives_total)"
+  if [[ $count -gt 0 ]]; then
+    note "The dSYMs are what crash reports need. The newest archive of each app always stays whole."
+    register_opp $((kb * 1024)) REVIEW "" "$(picker_desc "$ARCHIVES_ACTION" "$count")" "$ARCHIVES_ACTION"
+  fi
+  read -r count kb <<< "$(archives_total "$dir")"
+  # Without a path: the item above is about a part of the same folder
+  register_opp $(((${rest:-0} - kb) * 1024)) REVIEW "" "Xcode/Archives$([[ $count -eq 0 ]] || echo ": the rest")" \
+    "# Xcode → Window → Organizer → delete old archives"
 }
 
 # section_if body: without backups, prints nothing
@@ -2650,6 +2726,7 @@ if [[ $PROJECTS_ONLY -eq 1 ]]; then
   section "Project scan"
   printf '  Folder: %s\n' "$PROJECT_ROOT"
   run_spun "scanning projects..." scan_projects
+  [[ $OS != macos ]] || section_if "Xcode archives" section_archives
   return
 fi
 
@@ -2922,6 +2999,7 @@ if [[ $QUICK -eq 0 ]]; then
 else
   register_blind "--quick: node_modules, builds, worktrees and files >1 GB across \$HOME weren't scanned"
 fi
+[[ $OS != macos ]] || section_if "Xcode archives" section_archives
 
 # --- Huge stray files in ~ ---
 if [[ $QUICK -eq 0 ]]; then
@@ -3583,7 +3661,9 @@ enter_project_parent() {
     return
   fi
   [[ -d "$leaf" ]] || return 1
-  if [[ "$action" == "$NODE_MODULES_ACTION" ]]; then
+  if [[ "$action" == "$DERIVED_ACTION" ]]; then
+    is_derived_data "$leaf"
+  elif [[ "$action" == "$NODE_MODULES_ACTION" ]]; then
     [[ "$leaf" == node_modules ]]
   else
     case "$leaf" in
@@ -3798,6 +3878,9 @@ picker_context() {
       printf '         %sGit: %d repositories, %d with uncommitted changes, %d with commits on no remote%s\n' \
         "$C_YELLOW" "$repos" "$dirty" "$unpushed" "$C_RESET"
     fi
+  elif [[ "$2" == "$DERIVED_ACTION" ]]; then
+    packages=$(find "$1/Build/Products" -maxdepth 2 -name '*.app' -prune 2>/dev/null | sed 's|.*/||' | sort -u | paste -s -d , -)
+    [[ -z "$packages" ]] || printf '         %sHolds built apps: %s%s\n' "$C_YELLOW" "${packages//,/, }" "$C_RESET"
   elif [[ "$2" == "$NATIVE_ACTION" ]]; then
     packages=$(release_packages "$1")
     [[ -z "$packages" ]] || printf '         %sHolds packages: %s%s\n' "$C_YELLOW" "$packages" "$C_RESET"
@@ -3832,7 +3915,7 @@ refresh_project_items() {
   done
   sizes=$(project_group_sizes)
   for ((i=0; i<${#IT_CMD[@]}; i++)); do
-    is_project_action "${IT_CMD[i]}" || continue
+    is_project_action "${IT_CMD[i]}" && [[ "${IT_CMD[i]}" != "$ARCHIVES_ACTION" ]] || continue
     for ((n = 0; n < ${#PICKERS[@]}; n++)); do [[ "${PICKERS[n]}" == "${IT_CMD[i]}" ]] && break; done
     read -r count bytes <<< "$(awk -F'\t' -v n="$n" '$1 == n {print $2, $3}' <<< "$sizes")"
     set_item_bytes "$i" "${bytes:-0}"
@@ -3875,6 +3958,136 @@ parse_age() {
     i=$((i + 1))
     shift
   done
+}
+
+# "keep 3" → indexes of the archives that aren't among the 3 newest of their
+# app. parse_keep <answer> <position of each one in its app>...
+parse_keep() {
+  local keep i=0
+  [[ "$1" =~ ^[[:space:]]*keep[[:space:]]+0*([1-9][0-9]{0,4})[[:space:]]*$ ]] || return 1
+  keep=${BASH_REMATCH[1]}
+  shift
+  while [[ $# -gt 0 ]]; do
+    [[ $1 -le $keep ]] || echo "$i"
+    i=$((i + 1))
+    shift
+  done
+}
+
+# UUIDs of what is given, one "<uuid> (<architecture>)" per line
+uuids() {
+  xcrun dwarfdump --uuid "$@" 2>/dev/null | awk '$1 == "UUID:" { print $2, $3 }' | sort -u
+}
+
+dsym_uuids() {
+  local list=("$1"/dSYMs/*.dSYM)
+  [[ -e "${list[0]}" ]] && uuids "${list[@]}"
+}
+
+# UUIDs of the app in an archive: its dSYMs are only useful if they have them
+archived_app_uuids() {
+  local app dir name
+  app="$1/Products/$(archive_info "$1" ApplicationProperties.ApplicationPath)" || return 1
+  dir="$app"
+  [[ -f "$dir/Info.plist" ]] || dir="$app/Contents"
+  name=$(archive_info "$dir" CFBundleExecutable) || return 1
+  [[ "$dir" == "$app" ]] || dir="$dir/MacOS"
+  uuids "$dir/$name"
+}
+
+# Replaces an archive with a folder next to it that has its dSYMs and
+# Info.plist. Nothing goes until the copy is checked; $PROBLEM says why not.
+slim_archive() {
+  local path="$1" kept="${1%.xcarchive}.dSYMs" want app
+  PROBLEM=""
+  if [[ "$path" != /*.xcarchive || ! -d "$path" || -L "$path" ]]; then PROBLEM="moved or changed since the scan"; return 1; fi
+  if folder_in_use "$path"; then PROBLEM="in use by a running program"; return 1; fi
+  PROBLEM=$(git_problem "$path")
+  [[ -z "$PROBLEM" ]] || return 1
+  if [[ -e "$kept" || -L "$kept" ]]; then PROBLEM="$(tilde "$kept") already exists"; return 1; fi
+  want=$(dsym_uuids "$path")
+  app=$(archived_app_uuids "$path")
+  if [[ -z "$want" || -z "$app" ]] || grep -qvxF -- "$want" <<< "$app"; then
+    PROBLEM="its dSYMs are not the ones of the app"
+    return 1
+  fi
+  as_home_owner mkdir -- "$kept" || { PROBLEM="could not create $(tilde "$kept")"; return 1; }
+  if as_home_owner cp -Rp "$path/dSYMs" "$path/Info.plist" "$kept/" 2>/dev/null &&
+     diff -rq "$path/dSYMs" "$kept/dSYMs" >/dev/null 2>&1 && cmp -s "$path/Info.plist" "$kept/Info.plist" &&
+     [[ "$(dsym_uuids "$kept")" == "$want" ]]; then
+    as_home_owner rm -rf -- "$path" && [[ ! -e "$path" ]] && return 0
+    PROBLEM="part of it could not be deleted. The dSYMs are in $(tilde "$kept")"
+  else
+    as_home_owner rm -rf -- "$kept"
+    PROBLEM="the copy of the dSYMs does not match"
+  fi
+  return 1
+}
+
+select_archives() {
+  local item="$1" kb state app date version path last="" position=0 line sel i expected=0 count=0
+  local paths=() sizes=() positions=() parent device devices=" " disks=()
+  out ""
+  printf '  %sXcode archives%s\n' "$C_BOLD" "$C_RESET"
+  note "  What stays of each one is a folder next to it, with the dSYMs and Info.plist."
+  while IFS=$'\t' read -r kb state app date version path; do
+    [[ -d "$path" ]] || continue
+    [[ "$app" == "$last" ]] || { position=0; last="$app"; out "  $app"; }
+    position=$((position + 1))
+    if [[ "$state" == ok ]]; then
+      paths+=("$path") sizes+=("$kb") positions+=("$position")
+      printf '  %3d. %10s  %s  %s  %s%s%s\n' "${#paths[@]}" "$(human_bytes $((kb * 1024)))" "${date%%T*}" "$version" \
+        "$C_DIM" "$(tilde "$path")" "$C_RESET"
+    else
+      printf '    -  %10s  %s  %s  %s\n' "" "${date%%T*}" "$version" \
+        "$([[ "$state" == newest ]] && echo "the newest: stays whole" || echo "has no dSYMs")"
+    fi
+  done < "$ARCHIVES_FILE"
+  [[ ${#paths[@]} -gt 0 ]] || { note "  No archive can be reduced now."; return 0; }
+  while :; do
+    printf '  Choose archives (e.g. 1 3-5, or keep 3 to leave the 3 newest of each app whole, Enter to go back): '
+    IFS= read -r line && [[ -n "$line" ]] || return 0
+    if sel=$(parse_keep "$line" "${positions[@]}"); then
+      [[ -z "$sel" ]] || break
+      note "  No app has more than that."
+      continue
+    fi
+    if sel=$(parse_selection "$line" "${#paths[@]}"); then break; fi
+    printf '  Invalid selection. Choose numbers from 1 to %d.\n' "${#paths[@]}"
+  done
+  for i in $sel; do
+    count=$((count + 1))
+    expected=$((expected + sizes[i] * 1024))
+    printf '    %s\n' "$(tilde "${paths[i]}")"
+  done
+  out "  ${C_YELLOW}⚠ You can't export, submit or install these versions again. Only crash reports still work.${C_RESET}"
+  confirm "${C_RED}Keep only the dSYMs of $count archive(s) ($(human_bytes "$expected") less)?${C_RESET}" "yes" || { note "  Nothing was removed."; return 0; }
+  load_open_files
+  [[ $OPEN_KNOWN -eq 1 ]] || \
+    out "  ${C_YELLOW}⚠ Couldn't check which ones are in use (lsof is missing or failed).${C_RESET}"
+  for i in $sel; do
+    path=${paths[i]}
+    parent=${path%/*}
+    device=$(stat -f %d "$parent" 2>/dev/null)
+    if [[ -n "$device" && "$devices" != *" $device "* ]]; then
+      devices+="$device "
+      disks+=("$(tilde "$parent")" "$(avail_kb "$parent")" "$parent")
+    fi
+    if slim_archive "$path"; then
+      printf '  %s✓ Kept only the dSYMs of %s%s\n' "$C_GREEN" "$(tilde "$path")" "$C_RESET"
+    else
+      expected=0   # part of it stays: nothing to compare with
+      printf '  %s⚠ %s was kept: %s%s\n' "$C_YELLOW" "$(tilde "$path")" "$PROBLEM" "$C_RESET"
+    fi
+  done
+  [[ -z "${disks[0]:-}" ]] || report_gain "$expected" "${disks[@]}"
+  sel=$(cut -f6 "$ARCHIVES_FILE" | archive_rows)
+  printf '%s\n' "$sel" > "$ARCHIVES_FILE"
+  read -r count kb <<< "$(archives_total)"
+  set_item_bytes "$item" $((kb * 1024))
+  IT_DESC[item]=$(picker_desc "$ARCHIVES_ACTION" "$count")
+  IT_DONE[item]=$((count == 0))
+  printf '  Remaining: %s (%s)\n' "${IT_DESC[item]}" "$(human_bytes "${IT_BYTES[item]}")"
 }
 
 select_project_folders() {
@@ -4016,7 +4229,7 @@ select_items() {
   count=$(printf '%s\n' "$sel" | grep -c .)
   for i in $sel; do
     if is_project_action "${IT_CMD[i]}"; then
-      select_project_folders "$i"
+      if [[ "${IT_CMD[i]}" == "$ARCHIVES_ACTION" ]]; then select_archives "$i"; else select_project_folders "$i"; fi
       count=$((count - 1))
     fi
   done

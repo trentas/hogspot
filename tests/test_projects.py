@@ -371,6 +371,26 @@ class ProjectsTest(unittest.TestCase):
         # The kept files are not a build
         self.assertNotIn("kept", ask(item, "Enter to go back): "))
 
+    def test_derived_data_is_found_by_content(self):
+        def derived(path, *missing):
+            for name in ("Build/Products/Debug/Demo.app", "ModuleCache.noindex", "SourcePackages/node_modules"):
+                if name.split("/")[0] not in missing:
+                    (path / name).mkdir(parents=True)
+                    (path / name / "file").write_bytes(b"x" * (1 << 20))
+            key = "Other" if "key" in missing else "WorkspacePath"
+            (path / "info.plist").write_text(f"<plist><dict><key>{key}</key><string>/x</string></dict></plist>")
+        derived(self.src / "app/any name")
+        for name, missing in {"DerivedData": "Build", "app/no-key": "key", "app/no-cache": "ModuleCache.noindex"}.items():
+            derived(self.src / name, missing)
+        summary, ask = self.menu("--projects", self.src)
+        self.assertRegex(summary, r"MODERATE[^\n]*\n(?:.*\n)*? +\d+\. .*DerivedData in projects: 1 folder\(s\)")
+        rows = ask(self.number(summary, "DerivedData in projects"), "Enter to go back): ")
+        self.assertRegex(rows, r"app/any name\n +Holds built apps: Demo\.app")
+        self.assertNotRegex(rows, "no-key|no-cache|/DerivedData")
+        ask("1", "[y/N] ")
+        self.assertIn("0 folder(s)", ask("y"))
+        self.assertEqual({"no-key", "no-cache"}, {p.name for p in (self.src / "app").iterdir()})
+
     def test_worktrees(self):
         opened = self.home / "open"
         opened.write_text("/somewhere\n")
