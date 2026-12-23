@@ -1,5 +1,6 @@
 """Cleanup commands whose tool is missing, broken or versioned, or that free less than expected. Run with python3 tests/test_tools.py."""
 import os
+import plistlib
 from pathlib import Path
 import pty
 import re
@@ -94,6 +95,13 @@ class ToolsTest(unittest.TestCase):
         self.root = Path(temp.name).resolve()
         self.home = self.root / "home"
         self.home.mkdir()
+        # A copy that doesn't look at the disk of this machine
+        self.data = self.root / "data"
+        self.script = self.root / "hogspot.sh"
+        text = Path(SCRIPT).read_text()
+        self.assertEqual(1, text.count("DATA_ROOT=/System/Volumes/Data\n"))
+        self.script.write_text(text.replace("DATA_ROOT=/System/Volumes/Data\n", f"DATA_ROOT='{self.data}'\n"))
+        self.script.chmod(0o755)
         # Only these tools exist, so the result doesn't depend on the machine
         self.bins = self.root / "bin"
         self.bins.mkdir()
@@ -131,7 +139,7 @@ class ToolsTest(unittest.TestCase):
                   "    *) continue ;;\n  esac\n  printf '%d\\t%s\\n' \"$kb\" \"$path\"\ndone\n")
 
     def scan(self, *args):
-        return subprocess.run([SCRIPT, "--no-color", "--quick", "--no-menu", *args], env=self.env, cwd=self.root,
+        return subprocess.run([self.script, "--no-color", "--quick", "--no-menu", *args], env=self.env, cwd=self.root,
                               text=True, capture_output=True, check=True, timeout=60).stdout
 
     def scan_as_root(self, *args):
@@ -139,13 +147,13 @@ class ToolsTest(unittest.TestCase):
         as_root = [] if os.geteuid() == 0 else [shutil.which("unshare") or "unshare", "-r"]
         if as_root and (not shutil.which("unshare") or subprocess.run([*as_root, "true"], capture_output=True).returncode):
             self.skipTest("needs root or user namespaces")
-        return subprocess.run([*as_root, SCRIPT, "--no-color", "--no-menu", *args], env=self.env, cwd=self.root,
+        return subprocess.run([*as_root, self.script, "--no-color", "--no-menu", *args], env=self.env, cwd=self.root,
                               text=True, capture_output=True, check=True, timeout=60).stdout
 
     def menu(self, *args):
         """Opens the menu and returns (summary, ask), where ask(answer, prompt) gives the output up to prompt."""
         master, slave = pty.openpty()
-        proc = subprocess.Popen([SCRIPT, "--no-color", *(args or ["--quick"])], env=self.env, cwd=self.root,
+        proc = subprocess.Popen([self.script, "--no-color", *(args or ["--quick"])], env=self.env, cwd=self.root,
                                 stdin=slave, stdout=slave, stderr=slave)
         os.close(slave)
         self.addCleanup(os.close, master)
@@ -530,7 +538,7 @@ echo; echo "==> finished dry run: 5 candidates (disk space saved: 1.25 GiB)"
                   f"/dev/disk9s1 on {self.home}/disk (apfs, local, nodev, journaled)\nEND\n")
 
         def full(*args):
-            return subprocess.run([SCRIPT, "--no-color", "--no-menu", "--full", *args], env=self.env, cwd=self.root,
+            return subprocess.run([self.script, "--no-color", "--no-menu", "--full", *args], env=self.env, cwd=self.root,
                                   text=True, capture_output=True, check=True, timeout=60).stdout
         for report in (full("--projects", self.home), full()):
             self.assertIn("node_modules: 3 project folder(s)", report)
@@ -651,9 +659,73 @@ echo; echo "==> finished dry run: 5 candidates (disk space saved: 1.25 GiB)"
         temp.mkdir()
         (temp / f"claude-{os.geteuid()}").symlink_to(self.root / "elsewhere")
         self.env["CLAUDE_CODE_TMPDIR"] = str(temp)
-        report = subprocess.run([SCRIPT, "--no-color", "--no-menu", "--full"], env=self.env, cwd=self.root,
+        report = subprocess.run([self.script, "--no-color", "--no-menu", "--full"], env=self.env, cwd=self.root,
                                 text=True, capture_output=True, check=True, timeout=60).stdout
         self.assertNotIn("s/111", report)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS")
+    @unittest.skipIf(os.geteuid() == 0, "root can read every folder")
+    def test_macos_disk_map(self):
+        for name in ("du", "tee", "chmod"):
+            (self.bins / name).unlink(missing_ok=True)
+            (self.bins / name).symlink_to(shutil.which(name))
+        data = self.data
+        used = self.root / "used"
+        self.tool("df", f'#!/bin/bash\necho header\necho "x 9 $(cat {used}) 9 9% {data}"\n')
+        self.home = data / "Users/me"
+        self.env["HOME"] = str(self.home)
+        size = 11 << 20
+        for name in ("Users/me/Documents", "Users/other", "Applications", "System/Library/AssetsV2", "private/tmp",
+                     "private/var/db", "private/var/folders/x", "Library/open", "Library/closed", ".Spotlight-V100"):
+            (data / name).mkdir(parents=True)
+            (data / name / "file").write_bytes(os.urandom(size))
+        subprocess.run(["cp", "-c", data / "Applications/file", data / "private/var/folders/x/clone"], check=True)
+        (self.home / "OrbStack").mkdir()
+        (self.home / "OrbStack/file").write_bytes(bytes(size))
+        self.tool("mount", f'#!/bin/bash\necho "OrbStack:/ on {self.home}/OrbStack (nfs, nodev)"\n')
+        for name in ("Library/closed", ".Spotlight-V100"):
+            (data / name).chmod(0)
+            self.addCleanup((data / name).chmod, 0o700)
+        diskutil = {
+            "info": {"APFSContainerReference": "disk3"},
+            "apfs": {"Containers": [{"Volumes": [{"Name": "Data", "Roles": ["Data"], "CapacityInUse": 9 << 30},
+                                                 {"Name": "VM", "Roles": ["VM"], "CapacityInUse": 3 << 30},
+                                                 {"Name": "Extra", "Roles": [], "CapacityInUse": 5 << 30}]}]}}
+        for name, value in diskutil.items():
+            (self.root / f"{name}.plist").write_bytes(plistlib.dumps(value))
+        self.tool("diskutil", f'#!/bin/bash\ncat "{self.root}/$1.plist"\n')
+        (self.bins / "plutil").symlink_to("/usr/bin/plutil")
+
+        def scan(used_kb, *args):
+            used.write_text(str(used_kb))
+            result = subprocess.run([self.script, "--no-color", "--no-menu", "--full", *args], env=self.env, cwd=self.root,
+                                    text=True, capture_output=True, check=True, timeout=60)
+            self.assertEqual("", result.stderr)
+            return result.stdout
+
+        report = scan(3 << 20)
+        section = report[report.index("The whole disk"):]
+        section = section[:section.index("\n━━ ")]
+        rows = {name: size for size, name in re.findall(r"^ +([\d.]+ MB|\?)  (/.*)$", section, re.M)}
+        self.assertEqual("?", rows.pop("/.Spotlight-V100  (Spotlight index — root only)"))
+        self.assertEqual({"/Users/me", "/Users/other", "/Applications", "/private/tmp  (temporary files)",
+                          "/private/var/db  (macOS databases)", "/Library  (1 folder(s) in it couldn't be read)",
+                          "/System/Library/AssetsV2  (what macOS downloads: Apple Intelligence, simulator runtimes, voices…)",
+                          "/private/var/folders  (temporary files and caches of programs; 11.0 MB more are clones, which take no space)"},
+                         set(rows))
+        self.assertEqual({"11.0 MB"}, set(rows.values()))
+        self.assertIn("Measured: 88.0 MB of 3.0 GB used", section)
+        self.assertIn("2.9 GB unaccounted for", section)
+        self.assertIn("in 2 folder(s) that couldn't be read", section)
+        self.assertIn("2.9 GB of the disk is in no folder hogspot could measure", report)
+        self.assertRegex(section, r"5\.0 GB  Extra\n +3\.0 GB  VM\n")
+        self.assertNotIn("GB  Data", section)
+
+        report = scan(1000)
+        self.assertIn("More than what is used", report)
+        self.assertNotIn("unaccounted for", report)
+        self.assertNotRegex(report, r"-\d+\.\d [KMG]?B")
+        self.assertNotIn("The whole disk", scan(1000, "--quick"))
 
 
 if __name__ == "__main__":

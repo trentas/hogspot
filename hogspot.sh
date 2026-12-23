@@ -220,6 +220,8 @@ NODE_MODULES_FILE=$(mktemp)  # scan sizes and paths, largest first
 BUILDS_FILE=$(mktemp)
 NATIVE_FILE=$(mktemp)
 SESSIONS_FILE=$(mktemp)
+HOME_DU=$(mktemp)        # what each folder of $HOME takes up, and what du couldn't read
+HOME_DU_ERRORS=$(mktemp)
 OPEN_FILE=$(mktemp)    # files that running programs have open
 NODE_MODULES_ACTION='# Choose project folders in the interactive menu. For manual cleanup, run rm -rf -- node_modules inside the chosen project.'
 BUILDS_ACTION='# Choose build folders in the interactive menu. The next build regenerates them.'
@@ -548,7 +550,8 @@ dead_containers() {
 # become exit so they don't override the cleanup in --report mode)
 cleanup() {
   [[ -t 2 ]] && printf '\r\033[K' >&2
-  rm -f "$OPPS_FILE" "$BLIND_FILE" "$FULL_OUT" "$NODE_MODULES_FILE" "$BUILDS_FILE" "$NATIVE_FILE" "$SESSIONS_FILE" "$OPEN_FILE"
+  rm -f "$OPPS_FILE" "$BLIND_FILE" "$FULL_OUT" "$NODE_MODULES_FILE" "$BUILDS_FILE" "$NATIVE_FILE" "$SESSIONS_FILE" "$OPEN_FILE" \
+    "$HOME_DU" "$HOME_DU_ERRORS"
   return 0
 }
 trap cleanup EXIT
@@ -581,13 +584,15 @@ note() {
 }
 
 # Lists the top N children of a directory by size
+# $3 and $4 = files that keep the sizes and the errors of du
 top_children() {
   local dir="$1"
   local n="${2:-$TOP_N}"
   [[ -d "$dir" ]] || { note "  (does not exist: $dir)"; return; }
   # du -k + human_bytes (not du -h, which rounds up): the same directory
   # shows the same number in every section
-  du -sk "$dir"/* "$dir"/.[!.]* 2>/dev/null \
+  du -sk "$dir"/* "$dir"/.[!.]* 2>"${4:-/dev/null}" \
+    | tee "${3:-/dev/null}" \
     | sort -rn \
     | awk -F'\t' -v min="$MIN_LIST_KB" '$1 >= min' \
     | head -n "$n" \
@@ -1420,6 +1425,135 @@ root_leaf_note() {
     *) printf '%s\n' "$ROOT_SWAPS" | grep -qxF -- "$1" && echo "swap" ;;
   esac
   return 0
+}
+
+DATA_ROOT=/System/Volumes/Data
+
+# What each folder of the Data volume is, when the name doesn't say it
+data_leaf_note() {
+  case "$1" in
+    /System/Library/AssetsV2)  echo "what macOS downloads: Apple Intelligence, simulator runtimes, voices…" ;;
+    /.Spotlight-V100)          echo "Spotlight index" ;;
+    /.DocumentRevisions-V100)  echo "versions of your documents" ;;
+    /private/var/folders)      echo "temporary files and caches of programs" ;;
+    /private/var/db)           echo "macOS databases" ;;
+    /private/var/root)         echo "root's home" ;;
+    /private/tmp)              echo "temporary files" ;;
+    /opt)                      echo "Homebrew, among others" ;;
+  esac
+  return 0
+}
+
+# Folders to measure on the Data volume, one per line. The ones that only group
+# unrelated things go one level down.
+data_leaves() {
+  local dir path
+  for dir in "" /Users /System/Library /private /private/var; do
+    for path in "$DATA_ROOT$dir"/* "$DATA_ROOT$dir"/.[!.]*; do
+      [[ -d "$path" && ! -L "$path" && "$path" != *$'\n'* ]] || continue
+      case "${path#"$DATA_ROOT"}" in
+        /Users|/System|/private|/private/var|/Volumes) ;;
+        *) printf '%s\n' "$path" ;;
+      esac
+    done
+  done
+}
+
+# The other volumes that take space from the same container, as "bytes<TAB>name"
+apfs_volumes() {
+  local container list n i role
+  command -v diskutil >/dev/null 2>&1 && command -v plutil >/dev/null 2>&1 || return 0
+  container=$(diskutil info -plist "$DATA_ROOT" 2>/dev/null | plutil -extract APFSContainerReference raw - 2>/dev/null) || return 0
+  list=$(diskutil apfs list -plist "$container" 2>/dev/null) || return 0
+  n=$(plutil -extract Containers.0.Volumes raw - <<< "$list" 2>/dev/null) || return 0
+  for ((i = 0; i < n; i++)); do
+    role=$(plutil -extract "Containers.0.Volumes.$i.Roles.0" raw - <<< "$list" 2>/dev/null) || role=""
+    [[ "$role" != Data ]] || continue
+    printf '%s\t%s\n' "$(plutil -extract "Containers.0.Volumes.$i.CapacityInUse" raw - <<< "$list" 2>/dev/null)" \
+      "$(plutil -extract "Containers.0.Volumes.$i.Name" raw - <<< "$list" 2>/dev/null)"
+  done | grep -E '^[0-9]+' | sort -rn
+}
+
+# section body: where the space of the Data volume went, against what df says.
+# $HOME_DU has the home already measured.
+root_map_macos() {
+  local leaves=() path home="" locked=0 errors du_out kb clones=0 name note parts total used gap missing
+  [[ -d "$DATA_ROOT" ]] || return 0
+  section "The whole disk — where the space went"
+  errors=$(mktemp)
+  while IFS= read -r path; do
+    name="${path#"$DATA_ROOT"}"
+    if [[ "$path" -ef "$HOME" ]]; then
+      home="$name"
+    elif [[ ! -r "$path" || ! -x "$path" ]]; then
+      note=$(data_leaf_note "$name")
+      locked=$((locked + 1))
+      [[ -z "$note" ]] || printf '  %8s  %s  %s(%s — root only)%s\n' "?" "$name" "$C_DIM" "$note" "$C_RESET"
+    else
+      leaves+=("$path")
+    fi
+  done < <(data_leaves)
+
+  # -x: runtimes of simulators and other images are mounted inside these folders
+  du_out=$([[ ${#leaves[@]} -eq 0 ]] || run_spun "measuring the disk outside your home... (may take a while)" \
+    bash -c 'errors="$1"; shift; du -xsk "$@" 2>"$errors"' _ "$errors" "${leaves[@]}")
+  [[ -z "$home" ]] || {
+    # What a network mount shows (OrbStack has one) isn't in this folder
+    du_out+=$'\n'"$(MOUNTS="$(network_mounts "$HOME")" awk -F'\t' '
+      BEGIN { n = split(ENVIRON["MOUNTS"], list, "\n"); for (i = 1; i <= n; i++) mounted[ENVIRON["HOME"] "/" list[i]] = 1 }
+      !($2 in mounted) { s += $1 } END { print s+0 }' "$HOME_DU")"$'\t'"$DATA_ROOT$home"
+    # A pattern that matches nothing is not a folder that couldn't be read
+    grep -v ': No such file or directory$' "$HOME_DU_ERRORS" | sed "s|^du: |du: $DATA_ROOT|" >> "$errors"
+  }
+  # Browsers clone their whole app in here at each start: du counts every copy
+  if [[ -r "$DATA_ROOT/private/var/folders" ]]; then
+    clones=$(run_spun "measuring clones..." find_clones "$DATA_ROOT/private/var/folders")
+  fi
+
+  while IFS=$'\t' read -r kb path; do
+    [[ -n "$kb" ]] || continue
+    name="${path#"$DATA_ROOT"}"
+    parts=$(data_leaf_note "$name")
+    if [[ "$name" == /private/var/folders && ${clones:-0} -ge $MIN_LIST_KB ]]; then
+      parts+="; $(human_bytes $((clones * 1024))) more are clones, which take no space"
+    fi
+    missing=$(PREFIX="du: $path/" awk 'index($0, ENVIRON["PREFIX"]) == 1 { n++ } END { print n+0 }' "$errors")
+    [[ $missing -eq 0 ]] || parts+="${parts:+; }$missing folder(s) in it couldn't be read"
+    printf '  %8s  %s%s\n' "$(human_bytes $((kb * 1024)))" "$name" "${parts:+  $C_DIM($parts)$C_RESET}"
+  done < <(awk -F'\t' -v OFS='\t' -v dir="$DATA_ROOT/private/var/folders" -v clones="${clones:-0}" '
+             $2 == dir { $1 = ($1 > clones ? $1 - clones : 0) } { print }' <<< "$du_out" \
+           | sort -rn | awk -F'\t' -v min="$MIN_LIST_KB" '$1 >= min' | head -n "$TOP_N")
+  [[ $locked -eq 0 ]] || note "         $locked folder(s) only root can read"
+
+  total=$(( $(awk '{ s += $1 } END { print s+0 }' <<< "$du_out") - ${clones:-0} ))
+  missing=$(grep -c '^du: ' "$errors")
+  rm -f "$errors"
+  used=$(df -Pk "$DATA_ROOT" 2>/dev/null | awk 'NR==2 { print $3 }')
+  [[ "$used" =~ ^[0-9]+$ ]] || return 0
+  gap=$((used - total))
+  out ""
+  out "  ${C_BOLD}Measured: $(human_bytes $((total * 1024))) of $(human_bytes $((used * 1024))) used on the Data volume${C_RESET}"
+  if [[ $gap -lt 0 ]]; then
+    note "  More than what is used: copies made by APFS (clones) share their space, and each one counts in full here."
+  elif [[ $gap -ge 1048576 ]]; then   # under 1 GB it is noise
+    out "  ${C_YELLOW}$(human_bytes $((gap * 1024))) unaccounted for.${C_RESET}"
+    [[ $((locked + missing)) -eq 0 ]] ||
+      note "  Part of it is in $((locked + missing)) folder(s) that couldn't be read. Full Disk Access opens some, and sudo others: sudo HOME=\"$HOME\" $0"
+    note "  Local snapshots also keep deleted files, and so does a program that still has them open."
+    register_blind "$(human_bytes $((gap * 1024))) of the disk is in no folder hogspot could measure: folders it can't read, snapshots or deleted files still open"
+  fi
+
+  du_out=$(apfs_volumes)
+  [[ -n "$du_out" ]] || return 0
+  out ""
+  note "Other volumes that share the same space:"
+  while IFS=$'\t' read -r kb name; do
+    printf '  %8s  %s\n' "$(human_bytes "$kb")" "$name"
+  done <<< "$du_out"
+}
+
+find_clones() {
+  find "$1" -type f -links 1 -print0 2>/dev/null | apfs_shared_kb
 }
 
 root_map_linux() {
@@ -2477,7 +2611,16 @@ fi
 
 # --- Top-level folders of the home ---
 section "Top $TOP_N folders in \$HOME"
-run_spun "scanning \$HOME..." top_children "$HOME" "$TOP_N"
+run_spun "scanning \$HOME..." top_children "$HOME" "$TOP_N" "$HOME_DU" "$HOME_DU_ERRORS"
+
+# --- Where the whole disk went (after the home, to measure it only once) ---
+if [[ $OS == macos ]]; then
+  if [[ $QUICK -eq 0 ]]; then
+    root_map_macos
+  else
+    register_blind "--quick leaves out what the folders outside your home take up"
+  fi
+fi
 
 # --- Downloads ---
 dl_label=$(tilde "$DOWNLOADS_DIR")
