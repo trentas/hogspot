@@ -236,6 +236,9 @@ register_tip() {
   printf '%s\t%s\t%s\t%s\t%s\n' "$bytes" "TWEAK" "" "$2" "$3" >> "$OPPS_FILE"
 }
 
+# Lists the big deleted files that a program still has open
+DELETED_OPEN_CMD="sudo lsof -nP +L1 | awk 'NR == 1 || \$7 > 104857600'"
+
 # register_blind <text> — something the scan could not measure
 register_blind() {
   printf '%s\n' "$1" >> "$BLIND_FILE"
@@ -1083,16 +1086,16 @@ else
     note "  On Btrfs it is usually snapshots, which keep files that were deleted or changed since:"
     out "    ${C_BOLD}${rm_list}${C_RESET}"
     note "  If there are none, deleted files that some process still holds open:"
-    out "    ${C_BOLD}sudo lsof -nP +L1 | awk 'NR == 1 || \$7 > 104857600'${C_RESET}   ${C_DIM}# >100 MB; restart the process${C_RESET}"
+    out "    ${C_BOLD}${DELETED_OPEN_CMD}${C_RESET}   ${C_DIM}# >100 MB; restart the process${C_RESET}"
     register_tip 0 "$(human_bytes $((rm_gap_kb * 1024))) in use that no folder accounts for: Btrfs snapshots?" \
       "$rm_list  # only lists; they are your restore points: delete only the ones you won't go back to"
     return 0
   fi
   note "  Deleted files that some process still holds open (the space only comes back when it closes them):"
-  out "    ${C_BOLD}sudo lsof -nP +L1 | awk 'NR == 1 || \$7 > 104857600'${C_RESET}   ${C_DIM}# >100 MB; restart the process${C_RESET}"
+  out "    ${C_BOLD}${DELETED_OPEN_CMD}${C_RESET}   ${C_DIM}# >100 MB; restart the process${C_RESET}"
   note "  Or files hidden under a mount point (written before the disk was mounted)."
   register_tip 0 "$(human_bytes $((rm_gap_kb * 1024))) in use that no folder accounts for: deleted files still open?" \
-    "sudo lsof -nP +L1 | awk 'NR == 1 || \$7 > 104857600'  # only lists; the space comes back when you restart the process holding the file"
+    "$DELETED_OPEN_CMD  # only lists; the space comes back when you restart the process holding the file"
 fi
 
 }
@@ -1119,10 +1122,44 @@ fi
 
 }
 
+# What snapper keeps snapshots of: "config<TAB>folder". Doesn't need root, unlike
+# the snapshots themselves.
+snapper_configs() {
+  local dir config
+  command -v snapper >/dev/null 2>&1 || return 0
+  while IFS='|' read -r dir config; do
+    [[ "$dir" == /* && "$config" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]] && printf '%s\t%s\n' "$config" "$dir"
+  done < <(LC_ALL=C.UTF-8 LANGUAGE=en snapper --csvout --separator '|' list-configs --columns subvolume,config 2>/dev/null)
+  return 0
+}
+
+# snapper_list <config> → "number|default|active|date|description" (0 is the live system)
+snapper_list() {
+  LC_ALL=C.UTF-8 LANGUAGE=en snapper --iso --csvout --separator '|' -c "$1" \
+    list --columns number,default,active,date,description 2>/dev/null
+}
+
+# Reads a snapper_list and prints the numbers of its snapshots, "none" when there
+# are none, or nothing when any of them may be in use or the list can't be read.
+free_snapshots() {
+  awk -F'|' '
+    $1 !~ /^[0-9]+$/ { next }
+    $1 == 0 { ok = 1; next }
+    $2 != "no" || $3 != "no" { used = 1 }
+    { nums = nums (nums == "" ? "" : " ") $1 }
+    END { if (ok && !used) print (nums == "" ? "none" : nums) }'
+}
+
+# Trades the old snapshots for a new one, which doesn't have the deleted files.
+# snapshot_swap_cmd <config> <numbers>
+snapshot_swap_cmd() {
+  echo "sudo snapper -c $1 create -c number -d \"after hogspot\" && sudo snapper -c $1 delete --sync $2"
+}
+
 # The snapshots snapper keeps of the root, with the space that only each one
 # holds. Fails when they can't be measured.
 snapshots_btrfs() {
-  local btrfs sizes config="" listed="" newest="" num bytes default active date desc label tag
+  local btrfs sizes config="" listed="" newest="" num bytes default active date desc label tag nums
   if [[ $EUID -ne 0 ]]; then
     [[ -d /.snapshots ]] && register_blind "Btrfs snapshots: only root can measure them — sudo HOME=\"$HOME\" $0"
     return 1
@@ -1139,14 +1176,9 @@ snapshots_btrfs() {
     | sort -t$'\t' -k2,2nr)
   [[ -n "$sizes" ]] || return 1
 
-  if command -v snapper >/dev/null 2>&1; then
-    config=$(LC_ALL=C.UTF-8 LANGUAGE=en snapper --csvout --separator '|' list-configs --columns subvolume,config 2>/dev/null \
-      | awk -F'|' '$1 == "/" { print $2; exit }')
-    [[ "$config" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]] || config=""
-  fi
+  config=$(snapper_configs | awk -F'\t' '$2 == "/" { print $1; exit }')
   if [[ -n "$config" ]]; then
-    listed=$(LC_ALL=C.UTF-8 LANGUAGE=en snapper --iso --csvout --separator '|' -c "$config" \
-      list --columns number,default,active,date,description 2>/dev/null)
+    listed=$(snapper_list "$config")
     newest=$(awk -F'|' '$1 ~ /^[0-9]+$/ && $1 > n { n = $1 + 0 } END { print n }' <<< "$listed")
   fi
 
@@ -1167,9 +1199,16 @@ snapshots_btrfs() {
     printf '  %8s  %4s  %s%s\n' "$(human_bytes "$bytes")" "$num" "$label" "${tag:+  ${C_DIM}($tag)${C_RESET}}"
   done <<< "$sizes"
   note "  That is the most deleting one can free: compressed files take less than their size."
-  note "  What several snapshots share only comes back when all of them are deleted."
-  [[ -n "$config" ]] && \
-    out "    ${C_BOLD}sudo snapper -c $config delete --sync <number>${C_RESET}   ${C_DIM}# one at a time${C_RESET}"
+  note "  What several snapshots share isn't in any of these sizes. It only comes back when all"
+  note "  of them are deleted, the latest too."
+  [[ -n "$config" ]] || return 0
+  out "    ${C_BOLD}sudo snapper -c $config delete --sync <number>${C_RESET}   ${C_DIM}# one at a time${C_RESET}"
+  nums=$(free_snapshots <<< "$listed")
+  if [[ -n "$nums" && "$nums" != none ]]; then
+    note "  To get all of it back, finish cleaning and then trade them for a new one. You keep a way"
+    note "  back to the system of today, and lose the way back to the system of those days:"
+    out "    ${C_BOLD}$(snapshot_swap_cmd "$config" "$nums")${C_RESET}"
+  fi
   return 0
 }
 
@@ -2475,9 +2514,65 @@ snapshots_cmd() {
   esac
 }
 
-# What may be holding the space of files that were already deleted
+# Where an item frees space, or nothing when that isn't known. The items without
+# a path got their size from a tool, which also knows the folder.
+item_place() {
+  local path="${IT_PATH[$1]}"
+  if [[ -z "$path" ]]; then
+    case "$(cmd_code "${IT_CMD[$1]}")" in
+      "docker "*)          path=$(as_home_owner docker info -f '{{.DockerRootDir}}' 2>/dev/null) ;;
+      "podman "*)          path=$(as_home_owner podman info -f '{{.Store.GraphRoot}}' 2>/dev/null) ;;
+      "sudo paccache "*)   path=$(pacman-conf CacheDir 2>/dev/null | head -n 1) ;;
+      "sudo journalctl "*) path=/var/log/journal ;;
+      "sudo apt"*)         path=/usr ;;
+    esac
+  fi
+  path=${path%%\**}
+  [[ -n "$path" && -e "$path" ]] && printf '%s\n' "$path"
+  return 0
+}
+
+# Which snapper config keeps snapshots of a folder: "config<TAB>what it keeps",
+# "-" when none does and "?" when it can't tell. A snapshot has a single Btrfs
+# subvolume, each with its own device number: one of / has nothing of a /home
+# that is another subvolume.
+snapshots_of() {
+  local configs config dir dev kept
+  configs=$([[ -n "$1" && "$(stat -f -c %T "$1" 2>/dev/null)" == btrfs ]] && snapper_configs)
+  if [[ -z "$configs" ]] || ! dev=$(stat -L -c %d "$1" 2>/dev/null); then echo "?"; return 0; fi
+  while IFS=$'\t' read -r config dir; do
+    kept=$(stat -L -c %d "$dir" 2>/dev/null) || { echo "?"; return 0; }
+    [[ "$kept" == "$dev" ]] && { printf '%s\t%s\n' "$config" "$dir"; return 0; }
+  done <<< "$configs"
+  echo "-"
+}
+
+# How to get back what snapper's snapshots hold of the places that were cleaned
+# (see report_gain). Fails when they have none of it.
+snapper_held_hint() {
+  local config dir bytes nums limit found=1
+  while IFS=$'\t' read -r config dir bytes; do
+    [[ -n "$config" ]] || continue
+    nums=$(snapper_list "$config" | free_snapshots)   # only root gets an answer
+    [[ "$nums" != none ]] || continue
+    found=0
+    note "    snapper keeps snapshots of $dir, where $(human_bytes "$bytes") of this was. They hold every file"
+    note "    older than them: that space only comes back when all of those go, the latest too."
+    note "    To get it back, finish cleaning and then trade them for a new one. You keep a way back"
+    note "    to the system of today, and lose the way back to the system of those days:"
+    [[ -n "$nums" ]] || out "      ${C_BOLD}sudo snapper -c $config list${C_RESET}   ${C_DIM}# the numbers, all but 0${C_RESET}"
+    out "      ${C_BOLD}$(snapshot_swap_cmd "$config" "${nums:-<numbers>}")${C_RESET}"
+    limit=$(awk -F'"' '$1 == "NUMBER_CLEANUP=" { on = $2 } $1 == "NUMBER_LIMIT=" { n = $2 }
+                       END { if (on == "yes" && n ~ /^[0-9]+$/) print n }' "/etc/snapper/configs/$config" 2>/dev/null)
+    [[ -n "$limit" ]] && note "    Or wait: snapper deletes the old ones as new ones come, and keeps the last $limit."
+  done < <(awk -F'\t' 'NF == 4 { b[$3 FS $4] += $1 } END { for (k in b) printf "%s\t%.0f\n", k, b[k] }' <<< "$1")
+  return $found
+}
+
+# What may be holding the space of files that were already deleted.
+# space_held_hint <path> <cleaned, as in report_gain>
 space_held_hint() {
-  local fs="" list=""
+  local fs="" list="" compressed=0
   if [[ $OS == macos ]]; then
     if [[ "$(tmutil listlocalsnapshots / 2>/dev/null)" == *com.apple.TimeMachine* ]]; then
       note "    Local Time Machine snapshots may still hold it; macOS deletes them on its own."
@@ -2487,25 +2582,38 @@ space_held_hint() {
   else
     # not df -T: it doesn't know the type of a Btrfs subvolume without its own mount
     fs=$(stat -f -c %T "$1" 2>/dev/null)
+    [[ "$(findmnt -no OPTIONS -T "$1" 2>/dev/null)" == *compress* ]] && compressed=1
   fi
   list=$(snapshots_cmd "$fs")
-  if [[ -n "$list" ]]; then
+  if [[ "$fs" == btrfs ]] && snapper_held_hint "$2"; then
+    :
+  elif [[ "$fs" == btrfs && -n "$2" && "$2" != *$'\t?'* ]]; then
+    note "    It isn't snapper: it has no snapshot of the folders that were cleaned."
+    if [[ $compressed -eq 1 ]]; then
+      note "    This disk compresses files: a folder looks bigger than the space it takes, so this may"
+      note "    be all there was to get back."
+      compressed=0
+    fi
+    note "    Or a program still has the deleted files open, until you restart it. To see the big ones:"
+    out "      ${C_BOLD}${DELETED_OPEN_CMD}${C_RESET}"
+  elif [[ -n "$list" ]]; then
     note "    Snapshots ($fs) may still hold it: the space only comes back when they go too."
     note "    To see them: $list"
     note "    They are your restore points: delete only the ones you won't go back to."
-    [[ "$(findmnt -no OPTIONS -T "$1" 2>/dev/null)" == *compress* ]] && \
-      note "    This disk also compresses files: a folder looks bigger than the space it takes."
   else
     note "    Part of it may be shared with other folders, on another disk or open in a program,"
     note "    or the command found less to delete than the size of the folder suggests."
   fi
+  [[ $compressed -eq 1 ]] && note "    This disk also compresses files: a folder looks bigger than the space it takes."
+  return 0
 }
 
 # Shows how much each disk gained and says so when it is far from expected.
-# report_gain <expected bytes> <label> <free_kb before> <path> [<label> <before> <path>]...
+# cleaned has a line per folder: "bytes<TAB>shared bytes<TAB>answer of snapshots_of".
+# report_gain <expected bytes> <cleaned> <label> <free_kb before> <path> [<label> <before> <path>]...
 report_gain() {
-  local expected="$1" tries=0 gain after i
-  shift
+  local expected="$1" cleaned="$2" tries=0 gain after i shared hint
+  shift 2
   local disks=("$@")
   while :; do
     gain=0
@@ -2530,7 +2638,14 @@ report_gain() {
   if [[ $expected -ge $MIN_SUMMARY_BYTES && $gain -lt $((expected * 8 / 10)) ]]; then
     printf '  %s⚠ Expected ~%s, but the disk gained %s.%s\n' "$C_YELLOW" "$(human_bytes "$expected")" \
       "$(if [[ $gain -gt 0 ]]; then echo "only $(human_bytes "$gain")"; else echo nothing; fi)" "$C_RESET"
-    space_held_hint "${disks[2]}"
+    space_held_hint "${disks[2]}" "$cleaned"
+    return 0
+  fi
+  # The gain is the expected one, but without what snapshots were known to share
+  shared=$(awk -F'\t' 'NF == 4 { s += $2 } END { printf "%.0f\n", s }' <<< "$cleaned")
+  if [[ $shared -ge $MIN_SUMMARY_BYTES ]] && hint=$(snapper_held_hint "$cleaned"); then
+    printf '  %s⚠ %s is shared and may still be on the disk.%s\n' "$C_YELLOW" "$(human_bytes "$shared")" "$C_RESET"
+    printf '%s\n' "$hint"
   fi
   return 0
 }
@@ -2791,7 +2906,7 @@ show_item() {
 
 # Runs the (already confirmed) items by index and shows how much the disk gained
 run_items() {
-  local i code rc main label="disk" expected=0 disks=()
+  local i code rc main label="disk" expected=0 disks=() cleaned="" kept
   main=$(main_fs_path)
   if [[ $PROJECTS_ONLY -eq 1 ]]; then
     main="$PROJECT_ROOT"; label=$(tilde "$main")
@@ -2804,11 +2919,16 @@ run_items() {
     code=$(cmd_code "${IT_CMD[$i]}")
     out ""
     printf '  %s$ %s%s\n' "$C_BOLD" "$code" "$C_RESET"
+    kept="?"   # asked before: the folder may be gone afterwards
+    [[ $OS == linux ]] && kept=$(snapshots_of "$(item_place "$i")")
     if [[ "$code" == sudo\ * ]]; then bash -c "$code"; else as_home_owner bash -c "$code"; fi
     rc=$?
     if [[ $rc -eq 0 ]]; then
       # Tweaks free space later, and an upper bound promises nothing
-      [[ "${IT_RISK[i]}" == TWEAK ]] || is_upper_bound "${IT_CMD[i]}" || expected=$((expected + IT_BYTES[i] - IT_SHARED[i]))
+      if [[ "${IT_RISK[i]}" != TWEAK ]] && ! is_upper_bound "${IT_CMD[i]}"; then
+        expected=$((expected + IT_BYTES[i] - IT_SHARED[i]))
+        cleaned+="${IT_BYTES[i]}"$'\t'"${IT_SHARED[i]}"$'\t'"$kept"$'\n'
+      fi
       set_item_bytes "$i" 0
       IT_DONE[i]=1
       printf '  %s✓ %s%s\n' "$C_GREEN" "${IT_DESC[$i]}" "$C_RESET"
@@ -2817,7 +2937,7 @@ run_items() {
     fi
   done
   out ""
-  report_gain "$expected" "${disks[@]}"
+  report_gain "$expected" "$cleaned" "${disks[@]}"
   refresh_project_items
   return 0
 }
@@ -2950,7 +3070,7 @@ refresh_project_items() {
 select_project_folders() {
   local item="$1" action="${IT_CMD[$1]}" file="$NODE_MODULES_FILE" title="Project node_modules"
   local paths=() kb path modified line sel i chosen="" available=0 size="size unavailable"
-  local parent device devices=" " disks=() expected=0 chosen_paths=() shared
+  local parent device devices=" " disks=() expected=0 chosen_paths=() shared sizes=() cleaned="" kept
   if [[ "$action" == "$BUILDS_ACTION" ]]; then file="$BUILDS_FILE"; title="Build artifacts"; fi
   out ""
   printf '  %s%s%s\n' "$C_BOLD" "$title" "$C_RESET"
@@ -2962,7 +3082,7 @@ select_project_folders() {
     else
       modified=$(stat -c '%y' "$path" 2>/dev/null)
     fi
-    paths+=("$path")
+    paths+=("$path"); sizes+=("$kb")
     available=$((available + 1))
     printf '  %3d. %10s  %-10s  %s\n' "$available" "$(human_bytes "$((kb * 1024))")" \
       "${modified%% *}" "$(tilde "$path")"
@@ -2995,6 +3115,7 @@ select_project_folders() {
     expected=$((expected - shared))
     note "  $(human_bytes "$shared") is also used by other files and may stay on disk."
   else
+    shared=0
     note "  Files shared with other folders may stay on disk."
   fi
   confirm "Remove the selected folders ($size)?" || { note "  Nothing was removed."; return 0; }
@@ -3007,14 +3128,18 @@ select_project_folders() {
       devices+="$device "
       disks+=("$(tilde "$parent")" "$(avail_kb "$parent")" "$parent")
     fi
+    kept="?"
+    [[ $OS == linux ]] && kept=$(snapshots_of "$path")
     if remove_project_folder "$path" "$action"; then
+      cleaned+="$((sizes[i] * 1024))"$'\t'"$shared"$'\t'"$kept"$'\n'
+      shared=0   # measured for all of them together: counts once
       printf '  %s✓ Removed %s%s\n' "$C_GREEN" "$(tilde "$path")" "$C_RESET"
     else
       expected=0   # part of it stayed: nothing to compare with
       printf '  %s✗ Could not remove %s%s\n' "$C_RED" "$(tilde "$path")" "$C_RESET"
     fi
   done
-  [[ -n "${disks[0]:-}" ]] && report_gain "$expected" "${disks[@]}"
+  [[ -n "${disks[0]:-}" ]] && report_gain "$expected" "$cleaned" "${disks[@]}"
   refresh_project_items
   printf '  Remaining: %s (%s)\n' "${IT_DESC[item]}" "$(human_bytes "${IT_BYTES[item]}")"
 }

@@ -226,6 +226,88 @@ class ToolsTest(unittest.TestCase):
         else:
             self.assertIn("shared with other folders", result)
 
+    def snapper(self, *snapshots, home_device=35):
+        """Snapper keeps / (device 35); snapshots are "number|default|active", none = only root can list them."""
+        rows = "\n".join(f"{row}|2026-12-15 23:43:21|4.6.1-1" for row in ("0|no|no", *snapshots))
+        self.tool("snapper", f"""#!/bin/bash
+case "$*" in
+  *" list-configs "*) printf '%s\\n' 'subvolume|config' '/|root' ;;
+  *" -c root list "*) {f"printf '%s' 'number|default|active|date|description{chr(10)}{rows}{chr(10)}'" if snapshots else "echo 'No permissions.'; exit 1"} ;;
+  *) exit 1 ;;
+esac
+""")
+        self.tool("stat", STAT.replace("exec REAL", f"""case "$*" in
+  "-L -c %d /"|"-L -c %d $HOME/docker") echo 35; exit ;;
+  "-L -c %d $HOME"*) echo {home_device}; exit ;;
+esac
+exec REAL""").replace("REAL", shutil.which("stat")))
+        self.tool("findmnt", "#!/bin/bash\necho rw,noatime,compress=zstd:1\n")
+
+    @unittest.skipUnless(sys.platform == "linux", "Btrfs only exists on Linux")
+    def test_snapshots_are_blamed_only_for_what_they_keep(self):
+        # /home is another subvolume: a snapshot of / has nothing of it
+        self.snapper("5|no|no", home_device=56)
+        result = self.clean_npm("#!/bin/bash\n")
+        self.assertIn("⚠ Expected ~300.0 MB, but the disk gained nothing.", result)
+        self.assertIn("It isn't snapper", result)
+        self.assertIn("This disk compresses files", result)
+        self.assertIn("sudo lsof -nP +L1 | awk 'NR == 1 || $7 > 104857600'", result)
+        self.assertNotRegex(result, "may still hold|snapper (-c|list)")
+
+        # In the same subvolume, it says which ones have to go: all of them, once there is a new one
+        shutil.rmtree(self.home / ".npm")
+        self.snapper("1|no|no", "4|no|no", "5|no|no")
+        result = self.clean_npm("#!/bin/bash\n")
+        self.assertIn("snapper keeps snapshots of /, where 300.0 MB of this was", result)
+        self.assertIn('sudo snapper -c root create -c number -d "after hogspot" && '
+                      "sudo snapper -c root delete --sync 1 4 5\n", result)
+        self.assertNotIn("It isn't snapper", result)
+
+        # Never numbers it isn't sure of: without root, or with one in use
+        for snapshots in ((), ("4|no|yes", "5|no|no"), ("4|no|", "5|no|no")):
+            shutil.rmtree(self.home / ".npm")
+            self.snapper(*snapshots)
+            result = self.clean_npm("#!/bin/bash\n")
+            self.assertIn("sudo snapper -c root list ", result)
+            self.assertIn("delete --sync <numbers>\n", result)
+
+        # Nothing to blame when there isn't any
+        shutil.rmtree(self.home / ".npm")
+        self.snapper("")
+        self.assertIn("It isn't snapper", self.clean_npm("#!/bin/bash\n"))
+
+    @unittest.skipUnless(sys.platform == "linux", "Btrfs only exists on Linux")
+    def test_docker_is_where_its_daemon_says(self):
+        # The item has no folder, and the home is in another subvolume
+        (self.home / "docker").mkdir()
+        self.snapper("5|no|no", home_device=56)
+        self.tool("docker", """#!/bin/bash
+case "$*" in
+  "info -f {{.DockerRootDir}}") echo "$HOME/docker" ;;
+  "system df --format"*) echo "2GB (100%)" ;;
+esac
+""")
+        summary, ask = self.menu()
+        self.assertIn("Docker (reclaimable", summary)
+        ask(self.number(summary, "Docker (reclaimable"), "to confirm: ")
+        self.assertRegex(ask("yes"), r"snapper keeps snapshots of /, where \d\S* GB of this was")
+
+    @unittest.skipUnless(sys.platform == "linux", "Btrfs only exists on Linux")
+    def test_space_discounted_for_a_snapshot_says_how_to_get_it_back(self):
+        self.folders({".npm/_cacache": 300})
+        self.tool("npm", "#!/bin/bash\n")
+        self.tool("btrfs", """#!/bin/bash
+echo " 314572800   0   314572800  $HOME/.npm/_cacache"
+""")
+        for snapshots, blamed in (("5|no|no", True), ("", False)):
+            self.snapper(snapshots)
+            summary, ask = self.menu()
+            self.assertIn("(frees almost nothing)?", ask(self.number(summary, "~/.npm/_cacache"), "[y/N] "))
+            result = ask("y")
+            self.assertNotIn("Expected", result)
+            self.assertEqual(blamed, "⚠ 300.0 MB is shared and may still be on the disk." in result)
+            self.assertEqual(blamed, "delete --sync 5\n" in result)
+
     def test_part_of_the_space_comes_back(self):
         later = FREE_KB + 200 * 1024
         result = self.clean_npm(f'#!/bin/bash\n[[ "$1" != cache ]] || echo {later} > "$HOME/free-later"\n')
@@ -345,6 +427,13 @@ esac
         # Only the one that snapper says is free to go, is big enough and isn't the latest
         self.assertEqual(re.findall(r"↳ (sudo snapper .*? --sync \d+)", out), ["sudo snapper -c root delete --sync 1"])
         self.assertRegex(out, r"REVIEW .*\(6\.8 GB in total\)\n.* Btrfs snapshot 1 .*\(at most\)")
+
+        self.assertIn("What several snapshots share isn't in any of these sizes", out)
+        # Trading them all for a new one only shows when all of them are free to go
+        self.assertNotIn("after hogspot", out)
+        self.tool("snapper", snapper.replace("|no|yes|", "|no|no|").replace("|yes|no|", "|no|no|").replace("|no||", "|no|no|"))
+        self.assertIn('create -c number -d "after hogspot" && sudo snapper -c root delete --sync 1 2 3 4 5 6\n',
+                      self.scan_as_root("--full"))
 
         # Nothing is offered without a clear answer from snapper, but the sizes still show
         for broken in (snapper.replace("'/|root'", "'/|a;b'"), "#!/bin/bash\nexit 1\n"):
