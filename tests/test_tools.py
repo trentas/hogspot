@@ -46,6 +46,17 @@ exec REAL "$@"
 SLEEP = """#!/bin/bash
 [[ ! -f "$HOME/free-later" ]] || cat "$HOME/free-later" > "$HOME/free-kb"
 """
+# 'system df' fails while df-error exists, as with a broken container
+DOCKER = """#!/bin/bash
+case "$*" in
+  info) ;;
+  "system df"*)
+    [[ ! -f "$HOME/df-error" ]] || { cat "$HOME/df-error" >&2; exit 1; }
+    case "$*" in *Reclaimable*) echo "1.5GB (50%)" ;; *) echo "TYPE  RECLAIMABLE" ;; esac ;;
+  "ps -a --filter status=dead"*) [[ ! -f "$HOME/dead" ]] || cat "$HOME/dead" ;;
+  *) exit 2 ;;
+esac
+"""
 FREE_KB = 20_000_000
 
 
@@ -389,6 +400,56 @@ echo; echo "==> finished dry run: 5 candidates (disk space saved: 1.25 GiB)"
         self.assertRegex(report, r"SAFE .*\(1\.2 GB in total\)")
         self.assertRegex(report, r"1\.2 GB  pacman cache: old package versions\n +↳ sudo paccache -rk1")
         self.assertRegex(report, r"1\.8 GB  pacman cache: latest version of each package")
+
+    def test_docker_df_that_fails_is_reported(self):
+        self.tool("docker", DOCKER)
+        report = self.scan()
+        self.assertIn("Docker (reclaimable images/containers/volumes)", report)
+        self.assertNotIn("wasn't measured", report)
+        (self.home / "df-error").write_text("\nError response from daemon: rw layer snapshot not found\n")
+        report = self.scan()
+        self.assertNotIn("Docker (reclaimable", report)
+        self.assertIn("'docker system df' failed (Error response from daemon: rw layer snapshot not found)", report)
+        self.assertNotIn("docker rm -f", report)
+        (self.home / "dead").write_text("87a5e52bc9df\tconfident_galileo\nc53d561dbfa7\tzealous_lumiere\n")
+        self.assertIn("run again: docker rm -f 87a5e52bc9df c53d561dbfa7", self.scan())
+        # Harmless ones only show up in the section, not as something unmeasured
+        (self.home / "df-error").unlink()
+        self.assertNotIn("docker rm -f", self.scan())
+        full = self.scan("--full")
+        self.assertIn("confident_galileo", full)
+        self.assertIn("docker rm -f 87a5e52bc9df c53d561dbfa7", full)
+
+    @unittest.skipUnless(sys.platform == "darwin", "on Linux, find -xdev leaves other filesystems out")
+    def test_network_mounts_are_left_out(self):
+        (self.bins / "du").symlink_to(shutil.which("du"))
+        mounts = ["OrbStack", "odd [x] (1) * name"]
+        local = ["src", "disk", "odd x (1) other name"]
+        for name in [*mounts, *local]:
+            (self.home / name / "app/node_modules").mkdir(parents=True)
+            with open(self.home / name / "huge.img", "wb") as file:
+                file.truncate(1100 << 20)  # sparse
+        self.tool("mount", "#!/bin/bash\ncat <<'END'\n"
+                  "/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)\n"
+                  f"OrbStack:/OrbStack on {self.home}/OrbStack (nfs, nodev, nosuid, noatime, mounted by me)\n"
+                  f"//me@nas/x on {self.home}/{mounts[1]} (smbfs, nodev, nosuid, mounted by me)\n"
+                  f"/dev/disk9s1 on {self.home}/disk (apfs, local, nodev, journaled)\nEND\n")
+
+        def full(*args):
+            return subprocess.run([SCRIPT, "--no-color", "--no-menu", "--full", *args], env=self.env, cwd=self.root,
+                                  text=True, capture_output=True, check=True, timeout=60).stdout
+        for report in (full("--projects", self.home), full()):
+            self.assertIn("node_modules: 3 project folder(s)", report)
+            for name in mounts:
+                self.assertIn(f"Network mount left out: ~/{name}\n", report)
+                self.assertNotIn(f"{name}/app/node_modules", report)
+                self.assertNotIn(f"{name}/huge.img", report)
+            for name in local:
+                self.assertIn(f"{name}/app/node_modules", report)
+        for name in local:
+            self.assertIn(f"{self.home}/{name}/huge.img", report)
+        # Asked for by name, a folder inside a mount is still scanned
+        self.assertIn("node_modules: 1 project folder(s)", full("--projects", self.home / "OrbStack/app"))
 
 
 if __name__ == "__main__":
