@@ -86,6 +86,18 @@ case "$(uname -s)" in
     exit 1 ;;
 esac
 
+# Outside a UTF-8 locale, du on macOS changes the bytes of an accented name:
+# the path it prints doesn't exist and awk stops at it. Only the character set
+# changes here; messages and numbers keep the locale of the user.
+if [[ $OS == macos ]]; then
+  case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
+    *UTF-8|*utf8|*utf-8|*UTF8) ;;
+    *)
+      if [[ -n "${LC_ALL:-}" ]]; then export LANG="$LC_ALL"; unset LC_ALL; fi
+      export LC_CTYPE=en_US.UTF-8 ;;
+  esac
+fi
+
 DU_FILES0=0
 if [[ $QUICK -eq 0 && "$(du --version 2>/dev/null)" == *"GNU coreutils"* ]]; then DU_FILES0=1; fi
 
@@ -103,7 +115,8 @@ if [[ $OS == macos ]]; then
   CACHE_DIR="$HOME/Library/Caches"
   APPDATA_DIR="$HOME/Library/Application Support"
   # On macOS we don't limit find to one filesystem: CloudStorage and volumes
-  # mounted inside the home may be exactly what is taking up space.
+  # mounted inside the home may be exactly what is taking up space. Network
+  # mounts are skipped one by one (see skip_network_mounts).
   XDEV=""
 else
   CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}"
@@ -205,11 +218,58 @@ BLIND_FILE=$(mktemp)   # what was left out of the count (no root, daemon stopped
 FULL_OUT=$(mktemp)     # full report, section by section
 NODE_MODULES_FILE=$(mktemp)  # scan sizes and paths, largest first
 BUILDS_FILE=$(mktemp)
+NATIVE_FILE=$(mktemp)
+SESSIONS_FILE=$(mktemp)
+DERIVED_FILE=$(mktemp)
+ARCHIVES_FILE=$(mktemp)  # the scan leaves paths here, and section_archives the rows
+HOME_DU=$(mktemp)        # what each folder of $HOME takes up, and what du couldn't read
+HOME_DU_ERRORS=$(mktemp)
+OPEN_FILE=$(mktemp)    # files that running programs have open
 NODE_MODULES_ACTION='# Choose project folders in the interactive menu. For manual cleanup, run rm -rf -- node_modules inside the chosen project.'
 BUILDS_ACTION='# Choose build folders in the interactive menu. The next build regenerates them.'
+NATIVE_ACTION='# Choose old builds in the interactive menu. They may hold signed packages that a new build does not reproduce.'
+SESSIONS_ACTION='# Choose Claude Code sessions in the interactive menu. Their temporary files may hold work that was not saved anywhere else.'
+DERIVED_ACTION='# Choose DerivedData folders in the interactive menu. The next build takes longer, and the apps built there are lost.'
+# Not in PICKERS: part of each archive stays, so it has a menu of its own
+ARCHIVES_ACTION='# Choose Xcode archives in the interactive menu. Only their dSYMs stay: they cannot be exported or submitted again.'
+
+# The groups of folders the menu lets you choose from, in the order in which
+# they are charged for the hard links they share.
+PICKERS=("$BUILDS_ACTION" "$DERIVED_ACTION" "$NATIVE_ACTION" "$SESSIONS_ACTION" "$NODE_MODULES_ACTION")
 
 is_project_action() {
-  [[ "$1" == "$NODE_MODULES_ACTION" || "$1" == "$BUILDS_ACTION" ]]
+  [[ "$1" == "# Choose "*" in the interactive menu."* ]]
+}
+
+# File with the "KB<TAB>path" lines of a picker, largest first
+picker_file() {
+  case "$1" in
+    "$NODE_MODULES_ACTION") echo "$NODE_MODULES_FILE" ;;
+    "$BUILDS_ACTION") echo "$BUILDS_FILE" ;;
+    "$NATIVE_ACTION") echo "$NATIVE_FILE" ;;
+    "$SESSIONS_ACTION") echo "$SESSIONS_FILE" ;;
+    "$DERIVED_ACTION") echo "$DERIVED_FILE" ;;
+  esac
+}
+
+picker_risk() {
+  case "$1" in
+    "$NODE_MODULES_ACTION"|"$DERIVED_ACTION") echo MODERATE ;;
+    "$BUILDS_ACTION") echo SAFE ;;
+    *) echo REVIEW ;;
+  esac
+}
+
+# picker_desc <action> <count>
+picker_desc() {
+  case "$1" in
+    "$NODE_MODULES_ACTION") echo "node_modules: $2 project folder(s)" ;;
+    "$BUILDS_ACTION") echo "Build artifacts: $2 project folder(s)" ;;
+    "$NATIVE_ACTION") echo "Game and native builds: $2 item(s) in build folders" ;;
+    "$SESSIONS_ACTION") echo "Claude Code temporary files: $2 session(s)" ;;
+    "$DERIVED_ACTION") echo "DerivedData in projects: $2 folder(s)" ;;
+    "$ARCHIVES_ACTION") echo "Xcode archives: keep only the dSYMs of $2" ;;
+  esac
 }
 
 # Risk levels:
@@ -390,20 +450,119 @@ parse_size_to_bytes() {
 }
 
 # Sums a column of '<docker|podman> system df' in bytes (Size, Reclaimable)
+# container_df_bytes <tool> <column> [regular expression of the types to count]
 container_df_bytes() {
-  "$1" system df --format "{{.$2}}" 2>/dev/null \
-    | while IFS= read -r line; do
-        # each line: "1.8GB (72%)" or "0B"
-        parse_size_to_bytes "${line%% *}" si
+  local type size
+  "$1" system df --format "{{.Type}}|{{.$2}}" 2>/dev/null \
+    | while IFS='|' read -r type size; do
+        # each size: "1.8GB (72%)" or "0B"
+        [[ "$type" =~ ^(${3:-.*})$ ]] && parse_size_to_bytes "${size%% *}" si
       done \
     | awk '{s+=$1} END {print s+0}'
+}
+
+# What Docker can give back, one item per line: bytes, risk, description and
+# command, separated by tabs. Each kind has its own risk and its own command,
+# and no command touches a volume the user didn't choose.
+docker_items() {
+  local kind id a b c d bytes local_ids unused="" n_unused=0 n_local=0 untagged=0 n_untagged=0
+  local tests="" n_tests=0 tests_bytes=0 stopped volumes="" dates risk desc sep=$'\037' data
+  data=$(docker system df -v --format "{{range .Images}}I${sep}{{.ID}}${sep}{{.Repository}}${sep}{{.Containers}}${sep}{{.UniqueSize}}${sep}{{println}}{{end}}{{range .Containers}}C${sep}{{.ID}}${sep}{{.State}}${sep}{{.Size}}${sep}{{.Labels}}${sep}{{println}}{{end}}{{range .Volumes}}V${sep}{{.Name}}${sep}{{.Links}}${sep}{{.Size}}${sep}{{.Labels}}${sep}{{println}}{{end}}" 2>/dev/null) || return 1
+
+  while IFS="$sep" read -r kind id a b c d; do
+    [[ "$id" =~ ^[A-Za-z0-9][A-Za-z0-9_.:-]*$ ]] || continue
+    case "$kind" in
+      I)
+        [[ "$b" == 0 ]] || continue
+        if [[ "$a" == "<none>" ]]; then
+          # The size of an image counts layers that others also use
+          untagged=$((untagged + $(parse_size_to_bytes "$c" si))); n_untagged=$((n_untagged + 1))
+        else
+          unused+=" $id"; n_unused=$((n_unused + 1))
+        fi ;;
+      C)
+        [[ ",$c," == *,org.testcontainers=true,* && "$a" =~ ^(exited|created|dead)$ ]] || continue
+        tests+=" ${id:0:12}"; n_tests=$((n_tests + 1))
+        tests_bytes=$((tests_bytes + $(parse_size_to_bytes "$b" si))) ;;
+      V)
+        [[ "$a" == 0 ]] || continue
+        desc=""
+        [[ ",$c," =~ ,com\.docker\.compose\.project=([^,]*), ]] && desc="project ${BASH_REMATCH[1]}, "
+        volumes+="$(parse_size_to_bytes "$b" si)"$'\t'"$id"$'\t'"$desc"$'\n' ;;
+    esac
+  done <<< "$data"
+
+  bytes=$(container_df_bytes docker Reclaimable "Build Cache")
+  printf '%s\tSAFE\tDocker: build cache\tdocker builder prune -af\n' "$bytes"
+  printf '%s\tSAFE\tDocker: %d untagged image(s)\tdocker image prune -f\n' "$untagged" "$n_untagged"
+  [[ $n_tests -eq 0 ]] ||
+    printf '%s\tMODERATE\tDocker: %d stopped test container(s)\tdocker rm -v%s  # left by Testcontainers; their anonymous volumes go too\n' \
+      "$tests_bytes" "$n_tests" "$tests"
+
+  if [[ $n_unused -gt 0 ]]; then
+    # Docker 29 says where an image came from. Before it, only a pulled one had
+    # a digest; now all of them do.
+    # shellcheck disable=SC2086  # one word per image, all of them checked above
+    local_ids=$(docker image inspect --format '{{json .Identity}}' $unused 2>/dev/null) &&
+      n_local=$(grep -vc '"Pull"' <<< "$local_ids") ||
+      n_local=$(docker image inspect --format '{{len .RepoDigests}}' $unused 2>/dev/null | grep -c '^0$')
+    risk=MODERATE desc=""
+    [[ $n_local -eq 0 ]] || { risk=REVIEW; desc=", $n_local built here"; }
+    bytes=$(($(container_df_bytes docker Reclaimable "Images") - untagged))
+    printf '%s\t%s\tDocker: %d image(s) without a container%s\tdocker image prune -af  # %s\n' "$((bytes > 0 ? bytes : 0))" "$risk" \
+      "$n_unused" "$desc" "$([[ $n_local -gt 0 ]] && echo "the ones built here can't be downloaded again" || echo "they are downloaded again when needed")"
+  fi
+
+  stopped=$(($(container_df_bytes docker Reclaimable "Containers") - tests_bytes))
+  printf '%s\tREVIEW\tDocker: other stopped containers\t# what they wrote outside a volume is lost with them. See: docker ps -a -s, then docker rm <container>\n' \
+    "$((stopped > 0 ? stopped : 0))"
+
+  [[ -n "$volumes" ]] || return 0
+  # shellcheck disable=SC2046
+  dates=$(docker volume inspect --format '{{.Name}} {{.CreatedAt}}' $(cut -f2 <<< "$volumes") 2>/dev/null)
+  while IFS=$'\t' read -r bytes id desc; do
+    [[ -n "$id" ]] || continue
+    d=$(awk -v name="$id" '$1 == name { print substr($2, 1, 10) }' <<< "$dates")
+    printf '%s\tREVIEW\tDocker volume %s (%screated %s)\tdocker volume rm %s  # it may be the only copy of a database\n' \
+      "$bytes" "$id" "$desc" "${d:-?}" "$id"
+  done <<< "$volumes"
+}
+
+# Prints '<docker|podman> system df'. When it fails, says why and registers it
+# as not measured: the daemon can answer 'info' and still fail here.
+container_df() {
+  local tool="$1" name="$2" table err
+  if table=$("$tool" system df 2>/dev/null); then
+    printf '%s\n' "$table" | sed 's/^/    /'
+    return 0
+  fi
+  err=$("$tool" system df 2>&1 >/dev/null | awk 'NF { print substr($0, 1, 200); exit }' | tr -d '[:cntrl:]')
+  out "  ${C_YELLOW}⚠ '$tool system df' failed${err:+: $err}${C_RESET}"
+  register_blind "$name: what prune would free wasn't measured, because '$tool system df' failed${err:+ ($err)}"
+  return 1
+}
+
+# Containers whose removal Docker left halfway. They can't start again, and a
+# broken one makes 'docker system df' fail for all the others.
+dead_containers() {
+  local id name ids=""
+  while IFS=$'\t' read -r id name; do
+    [[ "$id" =~ ^[0-9a-f]+$ ]] || continue
+    [[ -n "$ids" ]] || out "  ${C_YELLOW}⚠ Dead containers (Docker couldn't finish removing them):${C_RESET}"
+    out "    $id  ${C_DIM}$name${C_RESET}"
+    ids+=" $id"
+  done < <(docker ps -a --filter status=dead --format '{{.ID}}\t{{.Names}}' 2>/dev/null)
+  [[ -n "$ids" ]] || return 0
+  out "  To remove them: ${C_BOLD}docker rm -f$ids${C_RESET}"
+  [[ "$1" -eq 0 ]] || register_blind "Docker: dead containers may be the cause; remove them and run again: docker rm -f$ids"
 }
 
 # Clears the spinner and temp files on exit (a single trap; INT/TERM
 # become exit so they don't override the cleanup in --report mode)
 cleanup() {
   [[ -t 2 ]] && printf '\r\033[K' >&2
-  rm -f "$OPPS_FILE" "$BLIND_FILE" "$FULL_OUT" "$NODE_MODULES_FILE" "$BUILDS_FILE"
+  rm -f "$OPPS_FILE" "$BLIND_FILE" "$FULL_OUT" "$NODE_MODULES_FILE" "$BUILDS_FILE" "$NATIVE_FILE" "$SESSIONS_FILE" "$OPEN_FILE" \
+    "$DERIVED_FILE" "$ARCHIVES_FILE" "$HOME_DU" "$HOME_DU_ERRORS"
   return 0
 }
 trap cleanup EXIT
@@ -436,13 +595,15 @@ note() {
 }
 
 # Lists the top N children of a directory by size
+# $3 and $4 = files that keep the sizes and the errors of du
 top_children() {
   local dir="$1"
   local n="${2:-$TOP_N}"
   [[ -d "$dir" ]] || { note "  (does not exist: $dir)"; return; }
   # du -k + human_bytes (not du -h, which rounds up): the same directory
   # shows the same number in every section
-  du -sk "$dir"/* "$dir"/.[!.]* 2>/dev/null \
+  du -sk "$dir"/* "$dir"/.[!.]* 2>"${4:-/dev/null}" \
+    | tee "${3:-/dev/null}" \
     | sort -rn \
     | awk -F'\t' -v min="$MIN_LIST_KB" '$1 >= min' \
     | head -n "$n" \
@@ -485,6 +646,39 @@ top_children_register() {
       done
 }
 
+# Network mounts below a folder, one path relative to it per line. Their files
+# aren't on this disk, or aren't loose files: OrbStack shows the inside of
+# containers and volumes at ~/OrbStack over NFS. macOS only: on Linux, -xdev
+# already leaves every other filesystem out.
+network_mounts() {
+  [[ $OS == macos ]] || return 0
+  local root
+  root=$(CDPATH='' cd -P -- "$1" 2>/dev/null && printf '%s' "$PWD") || return 0
+  # "<source> on <path> (<type>, local, ...)": only local volumes say "local"
+  mount 2>/dev/null | ROOT="${root%/}/" awk '
+    { at = index($0, " on /"); if (!at || !match($0, / \([^(]*\)$/)) next
+      path = substr($0, at + 4, RSTART - at - 4)
+      flags = substr($0, RSTART + 2, RLENGTH - 3)
+      if (index(", " flags ",", ", local,")) next
+      if (index(path, ENVIRON["ROOT"]) == 1) print substr(path, length(ENVIRON["ROOT"]) + 1) }'
+}
+
+# Sets MOUNT_PRUNE to the find tests that match the network mounts below a
+# folder, each one followed by -o, and says what is left out.
+# skip_network_mounts <folder> <folder as find prints it>
+MOUNT_PRUNE=()
+skip_network_mounts() {
+  local rel pattern
+  MOUNT_PRUNE=()
+  while IFS= read -r rel; do
+    [[ -n "$rel" ]] || continue
+    # -path takes a pattern, and the folder names are literal
+    pattern=$(printf '%s' "${2%/}/$rel" | sed 's/[][*?\\]/\\&/g')
+    MOUNT_PRUNE+=(-path "$pattern" -o)
+    note "  Network mount left out: $(tilde "${1%/}/$rel")"
+  done < <(network_mounts "$1")
+}
+
 # Looks for big files (>=MIN MB) in a directory, with limited depth
 big_files() {
   local dir="$1"
@@ -492,10 +686,12 @@ big_files() {
   local depth="${3:-4}"
   local n="${4:-$TOP_N}"
   [[ -d "$dir" ]] || return
+  skip_network_mounts "$dir" "$dir"
   # -exec instead of xargs: with no results, GNU xargs runs 'du' with no
   # arguments and measures the current directory
   # shellcheck disable=SC2086  # $XDEV is a single flag (or empty)
-  find "$dir" $XDEV -maxdepth "$depth" -type f -size +"${min_mb}"M -exec du -k {} + 2>/dev/null \
+  find "$dir" $XDEV -maxdepth "$depth" \( ${MOUNT_PRUNE[@]+"${MOUNT_PRUNE[@]}"} -false \) -prune -o \
+      -type f -size +"${min_mb}"M -exec du -k {} + 2>/dev/null \
     | sort -rn \
     | head -n "$n" \
     | while IFS=$'\t' read -r kb f; do
@@ -508,8 +704,10 @@ big_files_register() {
   local dir="$1" min_mb="$2" depth="$3" n="$4" risk="$5" label="$6"
   [[ -d "$dir" ]] || return 0
   local found
+  skip_network_mounts "$dir" "$dir"
   # shellcheck disable=SC2086
-  found=$(find "$dir" $XDEV -maxdepth "$depth" -type f -size +"${min_mb}"M -exec du -k {} + 2>/dev/null \
+  found=$(find "$dir" $XDEV -maxdepth "$depth" \( ${MOUNT_PRUNE[@]+"${MOUNT_PRUNE[@]}"} -false \) -prune -o \
+      -type f -size +"${min_mb}"M -exec du -k {} + 2>/dev/null \
     | sort -rn | head -n "$n")
   if [[ -z "$found" ]]; then
     note "  (no files over ${min_mb} MB)"
@@ -537,7 +735,9 @@ du_project_list() {
   if [[ $DU_FILES0 -eq 1 ]]; then
     tr '\n' '\0' | LC_ALL=C du "$1" --files0-from=- 2>/dev/null
   else
-    tr '\n' '\0' | LC_ALL=C xargs -0 du "$1" 2>/dev/null
+    # Not LC_ALL=C on macOS (see the locale above), where "total" isn't translated
+    if [[ $OS == macos ]]; then tr '\n' '\0' | xargs -0 du "$1" 2>/dev/null
+    else tr '\n' '\0' | LC_ALL=C xargs -0 du "$1" 2>/dev/null; fi
   fi
 }
 
@@ -557,15 +757,256 @@ rank_project_dirs() {
 }
 
 # Charge shared hard links once, starting with the SAFE build group. Each
-# row gives the kind, folder count and bytes it adds to the summary.
+# row gives the number of the picker, the folder count and the bytes it adds
+# to the summary.
 project_group_sizes() {
-  [[ -s "$BUILDS_FILE" || -s "$NODE_MODULES_FILE" ]] || return 0
-  cut -f2- "$BUILDS_FILE" "$NODE_MODULES_FILE" | du_project_list -sk \
-    | awk -F'\t' '
-      { kind = ($2 ~ /\/node_modules$/) ? "node_modules" : "Build artifacts"
-        count[kind]++; kb[kind]+=$1 }
-      function emit(k) { if (count[k]) printf "%s\t%d\t%.0f\n", k, count[k], kb[k]*1024 }
-      END { emit("node_modules"); emit("Build artifacts") }'
+  local n
+  for ((n = 0; n < ${#PICKERS[@]}; n++)); do
+    cut -f2- "$(picker_file "${PICKERS[n]}")" | awk -v n="$n" '{ print n "\t" $0 }'
+  done | {
+    local rows
+    rows=$(cat)
+    [[ -n "$rows" ]] || return 0
+    # The rows go first, so that each path du prints finds its group
+    { printf '%s\n' "$rows"; echo; printf '%s\n' "$rows" | cut -f2- | du_project_list -sk; } | awk -F'\t' '
+      !sizes && $0 == "" { sizes = 1; next }
+      { rest = substr($0, length($1) + 2) }
+      !sizes { group[rest] = $1; next }
+      rest in group { count[group[rest]]++; kb[group[rest]] += $1 }
+      END { for (g = 0; g < 20; g++) if (count[g]) printf "%d\t%d\t%.0f\n", g, count[g], kb[g] * 1024 }'
+  }
+}
+
+# Where Claude Code keeps the temporary files of its sessions, one real path per
+# line. The folder is in a place where anyone can create one: it has to be ours.
+claude_tmp_roots() {
+  local uid="$EUID" base root bases=(/tmp)
+  [[ $EUID -eq 0 && -n "${SUDO_UID:-}" ]] && uid="$SUDO_UID"
+  [[ $OS == linux ]] && bases+=("${TMPDIR:-/tmp}")
+  [[ -z "${CLAUDE_CODE_TMPDIR:-}" ]] || bases=("$CLAUDE_CODE_TMPDIR")
+  for base in "${bases[@]}"; do
+    root="${base%/}/claude-$uid"
+    [[ -d "$root" && ! -L "$root" && "$(owner_of "$root")" == "$uid" ]] || continue
+    (CDPATH='' cd -P -- "$root" 2>/dev/null && printf '%s\n' "$PWD")
+  done | awk '!seen[$0]++'
+}
+
+owner_of() {
+  if [[ $OS == macos ]]; then stat -f %u "$1" 2>/dev/null; else stat -c %u "$1" 2>/dev/null; fi
+}
+
+# Is this path the folder of a session? They are s/<number> and
+# <project>/<session id>.
+is_claude_session() {
+  local root rest re='^(s/[0-9]+|-[^/]*/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$'
+  while IFS= read -r root; do
+    rest="${1#"$root/"}"
+    [[ -n "$root" && "$rest" != "$1" && "$rest" =~ $re ]] && return 0
+  done <<< "$CLAUDE_ROOTS"
+  return 1
+}
+
+scan_claude_sessions() {
+  local root dir
+  while IFS= read -r root; do
+    [[ -n "$root" ]] || continue
+    for dir in "$root"/s/* "$root"/-*/*; do
+      [[ -d "$dir" && ! -L "$dir" && "$dir" != *[[:cntrl:]]* ]] && is_claude_session "$dir" && du -sk "$dir" 2>/dev/null
+    done
+  done <<< "$CLAUDE_ROOTS" | sort -rn | awk -F'\t' -v min="$MIN_LIST_KB" '$1 >= min' > "$SESSIONS_FILE"
+}
+
+# When the oldest Claude Code still running started, in seconds since 1970:
+# 0 when none is, nothing when there is no way to know.
+claude_running_since() {
+  local uid="$EUID" list
+  [[ $EUID -eq 0 && -n "${SUDO_UID:-}" ]] && uid="$SUDO_UID"
+  # The name of the program, and the command line for the one that runs on node
+  list=$(ps -axo uid=,etime=,comm= 2>/dev/null && ps -axo uid=,etime=,args= 2>/dev/null) || return 0
+  [[ -n "$list" ]] || return 0
+  printf '%s\n' "$list" | awk -v uid="$uid" -v now="$(date +%s)" '
+    $1 == uid && ($0 ~ /[ \/]claude$/ || $3 ~ /(^|\/)claude$/ || $0 ~ /\/claude\/versions\/|\/claude-code\/cli/) {
+      n = split($2, t, /[-:]/)   # [[days-]hours:]minutes:seconds
+      age = t[n] + 60 * t[n-1] + (n > 2 ? 3600 * t[n-2] : 0) + (n > 3 ? 86400 * t[n-3] : 0)
+      if (age > oldest) oldest = age
+      found = 1
+    }
+    END { print found ? now - oldest : 0 }'
+}
+
+# Why this session can't go now. An idle session has no open files, so what
+# Claude Code was running since the folder appeared also counts.
+session_problem() {
+  local id="${1##*/}" file pid started born
+  [[ $OPEN_KNOWN -eq 1 ]] || { echo "couldn't check whether it is in use (lsof is missing or failed)"; return; }
+  [[ "$id" == "${CLAUDE_CODE_SESSION_ID:-}" ]] && { echo "hogspot is running in this session"; return; }
+  for file in "$HOME"/.claude*/sessions/*.json "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/sessions/*.json; do
+    pid="${file##*/}"; pid="${pid%.json}"
+    [[ -f "$file" && "$pid" =~ ^[0-9]+$ ]] && grep -qF "\"$id\"" "$file" 2>/dev/null && ps -p "$pid" >/dev/null 2>&1 &&
+      { echo "the session is open"; return; }
+  done
+  started=$(claude_running_since)
+  [[ -n "$started" ]] || { echo "couldn't check whether Claude Code is running"; return; }
+  [[ $started -gt 0 ]] || return 0
+  # Not every Linux filesystem records when a folder was created
+  if [[ $OS == macos ]]; then born=$(stat -f %B "$1" 2>/dev/null); else born=$(stat -c %W "$1" 2>/dev/null); fi
+  [[ "$born" =~ ^[1-9][0-9]*$ ]] || born=$started
+  # A few seconds go by between the start of the program and its folder
+  if [[ $born -ge $((started - 5)) || $(newest_change "$1") -ge $((started - 5)) ]]; then
+    echo "may belong to a Claude Code that is still running. Quit it to clean this up"
+  fi
+}
+
+# Repositories in a folder and what would be lost with them, as
+# "<count> <with uncommitted changes> <with commits on no remote>".
+# A linked worktree leaves its branches in the main repository.
+unsaved_repos() {
+  local entry repo n=0 dirty=0 unpushed=0 revs
+  while IFS= read -r -d '' entry; do
+    repo="${entry%/.git}"
+    n=$((n + 1))
+    [[ -z "$(as_home_owner git --no-optional-locks -c core.fsmonitor=false -C "$repo" status --porcelain 2>&1 | sed -n 1p)" ]] || dirty=$((dirty + 1))
+    revs=(HEAD --branches)
+    if [[ -f "$entry" ]]; then
+      as_home_owner git -C "$repo" symbolic-ref -q HEAD >/dev/null 2>&1 && continue
+      revs=(HEAD)
+    elif ! as_home_owner git -C "$repo" rev-parse -q --verify HEAD >/dev/null 2>&1; then
+      revs=(--branches)
+    fi
+    [[ -z "$(as_home_owner git -C "$repo" rev-list -n 1 "${revs[@]}" --not --remotes 2>/dev/null)" ]] || unpushed=$((unpushed + 1))
+  done < <(find "$1" -name node_modules -prune -o -name .git -prune -print0 2>/dev/null)
+  echo "$n $dirty $unpushed"
+}
+
+# Removes the linked worktrees of repositories outside the folder the way git
+# wants, or their repository keeps a stale entry. Without --force: with changes
+# in one of them it fails, and the folder stays.
+remove_linked_worktrees() {
+  local entry main
+  while IFS= read -r -d '' entry; do
+    main=$(as_home_owner git -C "${entry%/.git}" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || continue
+    [[ "$main" == "$1"/* ]] && continue
+    as_home_owner git --git-dir="$main" worktree remove "${entry%/.git}" 2>/dev/null || return 1
+  done < <(find "$1" -name node_modules -prune -o -name .git -type f -print0 2>/dev/null)
+}
+
+# Repository of a linked worktree
+worktree_main() {
+  local gitdir
+  gitdir=$(sed -n 's/^gitdir: //p' "$1/.git" 2>/dev/null)
+  [[ "$gitdir" == /* ]] || gitdir="$1/$gitdir"   # git >= 2.48 accepts a relative path
+  gitdir="${gitdir%/worktrees/*}"
+  printf '%s\n' "${gitdir%/.git}"
+}
+
+# git in a worktree, without rewriting its index or starting a monitor
+wt_git() {
+  local wt="$1"
+  shift
+  as_home_owner git --no-optional-locks -c core.fsmonitor=false -C "$wt" "$@" 2>/dev/null
+}
+
+# Local changes and where the commits are
+worktree_info() {
+  local changes unpushed base info
+  changes=$(wt_git "$1" status --porcelain | wc -l)
+  info="$((changes + 0)) local change(s)"
+  unpushed=$(wt_git "$1" rev-list --count HEAD --not --remotes)
+  [[ ${unpushed:-0} -eq 0 ]] || info+=", $unpushed commit(s) on no remote"
+  base=$(wt_git "$1" symbolic-ref -q --short refs/remotes/origin/HEAD) ||
+    for base in origin/main origin/master main master ""; do
+      [[ -z "$base" ]] || wt_git "$1" rev-parse -q --verify "$base^{commit}" >/dev/null && break
+    done
+  if [[ -n "$base" ]] && wt_git "$1" merge-base --is-ancestor HEAD "$base"; then info+=", already in $base"; fi
+  printf '%s\n' "$info"
+}
+
+# Files git ignores that look like data and not like something a build makes
+ignored_data() {
+  local file
+  find "$1" \( -name .git -o -name node_modules -o -name dist -o -name coverage -o -name .next -o -name .nuxt \
+      -o -name .turbo -o -name target -o -name .venv -o -name DerivedData -o -name .godot \) -prune -o \
+      \( -path '*/.wrangler/state' -prune -o -type f \( -name '.env*' -o -name '*.sqlite' -o -name '*.sqlite3' -o -name '*.db' \) \) \
+      -print0 2>/dev/null \
+    | { wt_git "$1" check-ignore -z --stdin
+        # 1 means that none is ignored; anything else, that git didn't answer
+        [[ $? -le 1 ]] || printf 'files that git could not check\0'; } \
+    | while IFS= read -r -d '' file; do printf '%s\n' "${file#"$1/"}"; done
+}
+
+# Why this worktree can't simply go (nothing when it can). git itself only
+# refuses local changes: ignored files go without a question, and so do the
+# commits of a detached HEAD. Call load_open_files first.
+worktree_problem() {
+  local gitdir changes data unpushed
+  if ! changes=$(wt_git "$1" status --porcelain); then echo "git can't read this worktree"; return; fi
+  [[ -z "$changes" ]] || { echo "It has local changes"; return; }
+  if ! wt_git "$1" symbolic-ref -q HEAD >/dev/null; then
+    unpushed=$(wt_git "$1" rev-list -n 1 HEAD --not --remotes --branches --tags) || unpushed=unknown
+    [[ -z "$unpushed" ]] || { echo "It has commits on no branch, which would be lost"; return; }
+  fi
+  gitdir=$(wt_git "$1" rev-parse --git-dir)
+  [[ ! -e "$gitdir/locked" ]] || { echo "It is locked (git worktree unlock)"; return; }
+  data=$(ignored_data "$1")
+  if [[ -n "$data" ]]; then
+    printf 'It has data that git ignores and would delete: %s\n' \
+      "$(awk 'NR <= 3 { printf "%s%s", (NR > 1 ? ", " : ""), $0 } END { if (NR > 3) printf " and %d more", NR - 3 }' <<< "$data")"
+    return
+  fi
+  folder_in_use "$1" && echo "It is in use by a running program"
+  return 0
+}
+
+# Does this folder hold a project that writes its builds to build/ or builds/?
+# The names alone are too common.
+native_project() {
+  local f
+  for f in project.godot build.gradle build.gradle.kts pubspec.yaml; do
+    [[ -f "$1/$f" ]] && return 0
+  done
+  for f in "$1"/*.xcodeproj "$1"/*.xcworkspace; do [[ -d "$f" ]] && return 0; done
+  return 1
+}
+
+# Each build in a build folder is its own choice. What is under 10 MB (logs, a
+# .gdignore that keeps the folder in git) isn't worth one.
+native_builds() {
+  local root build wts="$1"
+  while IFS= read -r root; do
+    [[ -n "$root" ]] || continue
+    for build in "$root"/* "$root"/.[!.]*; do
+      [[ -e "$build" && ! -L "$build" && "$build" != *[[:cntrl:]]* ]] || continue
+      [[ "${build##*/}" != .git && "$build" != "$root/kept" ]] || continue
+      # A worktree in there has its own item
+      [[ -z "$wts" || $'\n'"$wts" != *$'\n'"$build"[/$'\n']* ]] || continue
+      du -sk "$build" 2>/dev/null
+    done
+  done | sort -rn | awk -F'\t' -v min="$MIN_LIST_KB" '$1 >= min'
+}
+
+# "2 ipa, 1 xcarchive": what a build holds that a new one may not reproduce
+release_packages() {
+  find "$1" -name '*.xcarchive' -prune -print -o \
+      -type f \( -name '*.ipa' -o -name '*.pkg' -o -name '*.aab' -o -name '*.apk' \) -print 2>/dev/null \
+    | sed 's/.*\.//' | sort | uniq -c | awk '{ printf "%s%d %s", (NR > 1 ? ", " : ""), $1, $2 }'
+}
+
+# When something in there last changed, in seconds since 1970. The date of the
+# folder itself only says when an entry of its first level came or went.
+newest_change() {
+  if [[ $OS == macos ]]; then find "$1" -type f -exec stat -f %m {} + 2>/dev/null; stat -f %m "$1" 2>/dev/null
+  else find "$1" -type f -printf '%T@\n' 2>/dev/null; stat -c %Y "$1" 2>/dev/null; fi \
+    | awk '{ all[NR] = int($1) } END { for (i = 1; i < NR || i == 1; i++) if (all[i] > max) max = all[i]; print max + 0 }'
+}
+
+date_of() {
+  if [[ $OS == macos ]]; then date -r "$1" +%F; else date -d "@$1" +%F; fi
+}
+
+# Is this the output of 'xcodebuild -derivedDataPath'? The name can be any:
+# what Xcode writes in it is what tells.
+is_derived_data() {
+  [[ -d "$1/Build" && -d "$1/ModuleCache.noindex" && ! -L "$1" ]] && grep -qa WorkspacePath "$1/info.plist" 2>/dev/null
 }
 
 # A single pass over the scan root looking for project junk: node_modules, build
@@ -575,12 +1016,13 @@ project_group_sizes() {
 # Worktrees count whole as REVIEW; what is inside them is not counted
 # again in the node_modules/builds totals.
 scan_projects() {
-  local list="" p gitdir wts="" nm_list="" art_list="" kb wt main ct days dirty info now wt_cmd
-  local kind count bytes file risk action home_prune=()
+  local list="" p gitdir wts="" nm_list="" art_list="" native="" derived="" kb wt main ct days info now wt_cmd problem
+  local n count bytes file action home_prune=()
   [[ -n "$PROJECT_PHYSICAL_ROOT" ]] || { register_blind "Projects: cannot open the scan root"; return; }
   if [[ $PROJECTS_ONLY -eq 0 || "$PROJECT_PHYSICAL_ROOT" == "$(cd -P -- "$HOME" && pwd -P)" ]]; then
     home_prune=(-path './.*' -o -path './Library' -o -path './snap' -o -path './go/pkg' -o)
   fi
+  skip_network_mounts "$PROJECT_ROOT" .
   # shellcheck disable=SC2086  # $XDEV is a single flag (or empty)
   while IFS= read -r -d '' p; do
     p="${PROJECT_ROOT%/}/${p#./}"
@@ -593,20 +1035,28 @@ scan_projects() {
       # Submodules point to .git/modules, linked worktrees to .git/worktrees.
       gitdir=$(sed -n 's/^gitdir: //p' "$p" 2>/dev/null)
       [[ "$gitdir" == */worktrees/* && "${p%/*}" != "$PROJECT_ROOT" ]] && wts+="${p%/*}"$'\n'
+    elif [[ "${p##*/}" == info.plist ]]; then
+      [[ "${p%/*}" != "${PROJECT_ROOT%/}" ]] && is_derived_data "${p%/*}" && derived+="${p%/*}"$'\n'
     else
       list+="$p"$'\n'
     fi
   done < <(cd -- "$PROJECT_ROOT" && find . $XDEV \
-      \( ${home_prune[@]+"${home_prune[@]}"} \( -name .git -type d \) \) -prune -o \
+      \( ${home_prune[@]+"${home_prune[@]}"} ${MOUNT_PRUNE[@]+"${MOUNT_PRUNE[@]}"} \( -name .git -type d \) \) -prune -o \
       \( -type d \( -name node_modules -o -name .next -o -name .nuxt -o -name .svelte-kit \
                    -o -name .turbo -o -name .parcel-cache -o -name target \) -prune -print0 \) -o \
+      \( -type d -name '*.xcarchive' -prune -print0 \) -o \
+      \( -type f -name info.plist -print0 \) -o \
+      \( -type d \( -name build -o -name builds \) -print0 \) -o \
       \( -type f -name .git -print0 \) 2>/dev/null)
 
   while IFS= read -r p; do
     [[ -n "$p" ]] || continue
-    under_any "$p" "$wts" && continue
+    # find lists a folder before what is in it
+    under_any "$p" "$wts" || under_any "$p" "$native" || under_any "$p" "$derived" && continue
     case "${p##*/}" in
+      build|builds) native_project "${p%/*}" && native+="$p"$'\n' ;;
       node_modules) nm_list+="$p"$'\n' ;;
+      *.xcarchive) printf '%s\n' "$p" >> "$ARCHIVES_FILE" ;;
       target)  # Rust/Maven builds only; 'target' is too common a name
         [[ -f "$(dirname "$p")/Cargo.toml" || -f "$(dirname "$p")/pom.xml" ]] && art_list+="$p"$'\n' ;;
       *) art_list+="$p"$'\n' ;;
@@ -615,44 +1065,45 @@ scan_projects() {
 
   rank_project_dirs "$NODE_MODULES_FILE" <<< "$nm_list"
   rank_project_dirs "$BUILDS_FILE" <<< "$art_list"
+  while IFS= read -r p; do
+    [[ -z "$p" ]] || under_any "$p" "$wts" || under_any "$p" "$native" || printf '%s\n' "$p"
+  done <<< "$derived" | rank_project_dirs "$DERIVED_FILE"
+  native_builds "$wts" <<< "$native" > "$NATIVE_FILE"
   [[ -s "$NODE_MODULES_FILE" ]] || note "  No project node_modules found."
-  while IFS=$'\t' read -r kind count bytes; do
-    if [[ "$kind" == node_modules ]]; then
-      file="$NODE_MODULES_FILE" risk=MODERATE action="$NODE_MODULES_ACTION"
-    else
-      file="$BUILDS_FILE" risk=SAFE action="$BUILDS_ACTION"
-    fi
-    note "$kind (top $TOP_N):"
+  while IFS=$'\t' read -r n count bytes; do
+    action="${PICKERS[n]}"
+    file=$(picker_file "$action")
+    note "$(picker_desc "$action" "$count") (top $TOP_N):"
     while IFS=$'\t' read -r kb p; do
       printf '  %8s  %s\n' "$(human_bytes "$((kb * 1024))")" "$p"
-      if [[ $PROJECTS_ONLY -eq 1 || $FULL -eq 1 || -n "$REPORT_FILE" ]]; then project_context "$p"; fi
+      if [[ $PROJECTS_ONLY -eq 1 || $FULL -eq 1 || -n "$REPORT_FILE" ]]; then picker_context "$p" "$action"; fi
     done < <(head -n "$TOP_N" "$file")
     out "  ${C_BOLD}Total: $count folder(s), $(human_bytes "$bytes")${C_RESET}"
-    register_opp "$bytes" "$risk" "" "$kind: $count project folder(s)" "$action"
+    register_opp "$bytes" "$(picker_risk "$action")" "" "$(picker_desc "$action" "$count")" "$action"
   done < <(project_group_sizes)
 
   if [[ -n "$wts" ]]; then
     out ""
     note "Git worktrees (each one is a full checkout, with its own node_modules):"
     now=$(date +%s)
+    load_open_files
     while IFS= read -r wt; do
       [[ -n "$wt" ]] && du -sk "$wt" 2>/dev/null
     done <<< "$wts" \
       | sort -rn \
       | while IFS=$'\t' read -r kb wt; do
-          gitdir=$(sed -n 's/^gitdir: //p' "$wt/.git" 2>/dev/null)
-          [[ "$gitdir" == /* ]] || gitdir="$wt/$gitdir"   # git >= 2.48 accepts a relative path
-          main="${gitdir%/worktrees/*}"; main="${main%/.git}"
+          main=$(worktree_main "$wt")
           ct=$(git -C "$wt" log -1 --format=%ct 2>/dev/null)
           days=$(( (now - ${ct:-$now}) / 86400 ))
-          # --no-optional-locks: status doesn't rewrite .git/index (read-only)
-          dirty=$(git -C "$wt" --no-optional-locks status --porcelain 2>/dev/null | wc -l)
           if [[ $days -eq 0 ]]; then info="last commit today"; else info="last commit ${days}d ago"; fi
-          info+=", $((dirty + 0)) local change(s)"
+          info+=", $(worktree_info "$wt")"
+          problem=$(worktree_problem "$wt")
           printf '  %8s  %s%s%s  %s(%s)%s\n' "$(human_bytes $((kb * 1024)))" \
             "$C_DIM" "$wt" "$C_RESET" "$C_DIM" "$info" "$C_RESET"
-          wt_cmd="git -C \"$main\" worktree remove \"$wt\"  # --force discards local changes"
-          shell_safe "$main" || wt_cmd="# remove it with git: $wt_cmd"
+          [[ -z "$problem" ]] || printf '            %s%s%s\n' "$C_YELLOW" "$problem" "$C_RESET"
+          wt_cmd="git -C \"$main\" worktree remove \"$wt\"  # its branch and commits stay in the repository"
+          shell_safe "$main" || problem="remove it with git"
+          [[ -z "$problem" ]] || wt_cmd="# $problem. The command is: ${wt_cmd%%  \#*}"
           register_opp "$((kb * 1024))" "REVIEW" "$wt" "Git worktree: $(basename "$wt") ($info)" "$wt_cmd"
         done
   fi
@@ -999,6 +1450,135 @@ root_leaf_note() {
     *) printf '%s\n' "$ROOT_SWAPS" | grep -qxF -- "$1" && echo "swap" ;;
   esac
   return 0
+}
+
+DATA_ROOT=/System/Volumes/Data
+
+# What each folder of the Data volume is, when the name doesn't say it
+data_leaf_note() {
+  case "$1" in
+    /System/Library/AssetsV2)  echo "what macOS downloads: Apple Intelligence, simulator runtimes, voices…" ;;
+    /.Spotlight-V100)          echo "Spotlight index" ;;
+    /.DocumentRevisions-V100)  echo "versions of your documents" ;;
+    /private/var/folders)      echo "temporary files and caches of programs" ;;
+    /private/var/db)           echo "macOS databases" ;;
+    /private/var/root)         echo "root's home" ;;
+    /private/tmp)              echo "temporary files" ;;
+    /opt)                      echo "Homebrew, among others" ;;
+  esac
+  return 0
+}
+
+# Folders to measure on the Data volume, one per line. The ones that only group
+# unrelated things go one level down.
+data_leaves() {
+  local dir path
+  for dir in "" /Users /System/Library /private /private/var; do
+    for path in "$DATA_ROOT$dir"/* "$DATA_ROOT$dir"/.[!.]*; do
+      [[ -d "$path" && ! -L "$path" && "$path" != *$'\n'* ]] || continue
+      case "${path#"$DATA_ROOT"}" in
+        /Users|/System|/private|/private/var|/Volumes) ;;
+        *) printf '%s\n' "$path" ;;
+      esac
+    done
+  done
+}
+
+# The other volumes that take space from the same container, as "bytes<TAB>name"
+apfs_volumes() {
+  local container list n i role
+  command -v diskutil >/dev/null 2>&1 && command -v plutil >/dev/null 2>&1 || return 0
+  container=$(diskutil info -plist "$DATA_ROOT" 2>/dev/null | plutil -extract APFSContainerReference raw - 2>/dev/null) || return 0
+  list=$(diskutil apfs list -plist "$container" 2>/dev/null) || return 0
+  n=$(plutil -extract Containers.0.Volumes raw - <<< "$list" 2>/dev/null) || return 0
+  for ((i = 0; i < n; i++)); do
+    role=$(plutil -extract "Containers.0.Volumes.$i.Roles.0" raw - <<< "$list" 2>/dev/null) || role=""
+    [[ "$role" != Data ]] || continue
+    printf '%s\t%s\n' "$(plutil -extract "Containers.0.Volumes.$i.CapacityInUse" raw - <<< "$list" 2>/dev/null)" \
+      "$(plutil -extract "Containers.0.Volumes.$i.Name" raw - <<< "$list" 2>/dev/null)"
+  done | grep -E '^[0-9]+' | sort -rn
+}
+
+# section body: where the space of the Data volume went, against what df says.
+# $HOME_DU has the home already measured.
+root_map_macos() {
+  local leaves=() path home="" locked=0 errors du_out kb clones=0 name note parts total used gap missing
+  [[ -d "$DATA_ROOT" ]] || return 0
+  section "The whole disk — where the space went"
+  errors=$(mktemp)
+  while IFS= read -r path; do
+    name="${path#"$DATA_ROOT"}"
+    if [[ "$path" -ef "$HOME" ]]; then
+      home="$name"
+    elif [[ ! -r "$path" || ! -x "$path" ]]; then
+      note=$(data_leaf_note "$name")
+      locked=$((locked + 1))
+      [[ -z "$note" ]] || printf '  %8s  %s  %s(%s — root only)%s\n' "?" "$name" "$C_DIM" "$note" "$C_RESET"
+    else
+      leaves+=("$path")
+    fi
+  done < <(data_leaves)
+
+  # -x: runtimes of simulators and other images are mounted inside these folders
+  du_out=$([[ ${#leaves[@]} -eq 0 ]] || run_spun "measuring the disk outside your home... (may take a while)" \
+    bash -c 'errors="$1"; shift; du -xsk "$@" 2>"$errors"' _ "$errors" "${leaves[@]}")
+  [[ -z "$home" ]] || {
+    # What a network mount shows (OrbStack has one) isn't in this folder
+    du_out+=$'\n'"$(MOUNTS="$(network_mounts "$HOME")" awk -F'\t' '
+      BEGIN { n = split(ENVIRON["MOUNTS"], list, "\n"); for (i = 1; i <= n; i++) mounted[ENVIRON["HOME"] "/" list[i]] = 1 }
+      !($2 in mounted) { s += $1 } END { print s+0 }' "$HOME_DU")"$'\t'"$DATA_ROOT$home"
+    # A pattern that matches nothing is not a folder that couldn't be read
+    grep -v ': No such file or directory$' "$HOME_DU_ERRORS" | sed "s|^du: |du: $DATA_ROOT|" >> "$errors"
+  }
+  # Browsers clone their whole app in here at each start: du counts every copy
+  if [[ -r "$DATA_ROOT/private/var/folders" ]]; then
+    clones=$(run_spun "measuring clones..." find_clones "$DATA_ROOT/private/var/folders")
+  fi
+
+  while IFS=$'\t' read -r kb path; do
+    [[ -n "$kb" ]] || continue
+    name="${path#"$DATA_ROOT"}"
+    parts=$(data_leaf_note "$name")
+    if [[ "$name" == /private/var/folders && ${clones:-0} -ge $MIN_LIST_KB ]]; then
+      parts+="; $(human_bytes $((clones * 1024))) more are clones, which take no space"
+    fi
+    missing=$(PREFIX="du: $path/" awk 'index($0, ENVIRON["PREFIX"]) == 1 { n++ } END { print n+0 }' "$errors")
+    [[ $missing -eq 0 ]] || parts+="${parts:+; }$missing folder(s) in it couldn't be read"
+    printf '  %8s  %s%s\n' "$(human_bytes $((kb * 1024)))" "$name" "${parts:+  $C_DIM($parts)$C_RESET}"
+  done < <(awk -F'\t' -v OFS='\t' -v dir="$DATA_ROOT/private/var/folders" -v clones="${clones:-0}" '
+             $2 == dir { $1 = ($1 > clones ? $1 - clones : 0) } { print }' <<< "$du_out" \
+           | sort -rn | awk -F'\t' -v min="$MIN_LIST_KB" '$1 >= min' | head -n "$TOP_N")
+  [[ $locked -eq 0 ]] || note "         $locked folder(s) only root can read"
+
+  total=$(( $(awk '{ s += $1 } END { print s+0 }' <<< "$du_out") - ${clones:-0} ))
+  missing=$(grep -c '^du: ' "$errors")
+  rm -f "$errors"
+  used=$(df -Pk "$DATA_ROOT" 2>/dev/null | awk 'NR==2 { print $3 }')
+  [[ "$used" =~ ^[0-9]+$ ]] || return 0
+  gap=$((used - total))
+  out ""
+  out "  ${C_BOLD}Measured: $(human_bytes $((total * 1024))) of $(human_bytes $((used * 1024))) used on the Data volume${C_RESET}"
+  if [[ $gap -lt 0 ]]; then
+    note "  More than what is used: copies made by APFS (clones) share their space, and each one counts in full here."
+  elif [[ $gap -ge 1048576 ]]; then   # under 1 GB it is noise
+    out "  ${C_YELLOW}$(human_bytes $((gap * 1024))) unaccounted for.${C_RESET}"
+    [[ $((locked + missing)) -eq 0 ]] ||
+      note "  Part of it is in $((locked + missing)) folder(s) that couldn't be read. Full Disk Access opens some, and sudo others: sudo HOME=\"$HOME\" $0"
+    note "  Local snapshots also keep deleted files, and so does a program that still has them open."
+    register_blind "$(human_bytes $((gap * 1024))) of the disk is in no folder hogspot could measure: folders it can't read, snapshots or deleted files still open"
+  fi
+
+  du_out=$(apfs_volumes)
+  [[ -n "$du_out" ]] || return 0
+  out ""
+  note "Other volumes that share the same space:"
+  while IFS=$'\t' read -r kb name; do
+    printf '  %8s  %s\n' "$(human_bytes "$kb")" "$name"
+  done <<< "$du_out"
+}
+
+find_clones() {
+  find "$1" -type f -links 1 -print0 2>/dev/null | apfs_shared_kb
 }
 
 root_map_linux() {
@@ -1622,7 +2202,69 @@ note "  (Profiles, extensions, IndexedDB and Local Storage are site data — lef
 
 }
 
+# --- Temporary files (macOS) --------------------------------------------------
+
+SYSTEM_TMP=/private/tmp
+
+# Why something in a temporary folder can't simply go (nothing when it can).
+# Call load_open_files first.
+temp_problem() {
+  [[ $OPEN_KNOWN -eq 1 ]] || { echo "Couldn't check whether it is in use (lsof is missing or failed)"; return; }
+  if folder_in_use "$1"; then echo "In use by a running program"
+  elif [[ $(newest_change "$1") -gt $(($(date +%s) - 86400)) ]]; then echo "It changed in the last day"
+  elif [[ -n "$(find "$1" -name node_modules -prune -o -name .git -print 2>/dev/null | sed -n 1p)" ]]; then echo "It holds a git repository"
+  fi
+}
+
+# section_if body: what the user left in the temporary folders. macOS cleans
+# them, but only at a restart or after days without use.
+section_temp_macos() {
+  local dir path kb own clones note problem cmd candidates=()
+  dir=$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null) && dir=$(CDPATH='' cd -P -- "$dir" 2>/dev/null && printf '%s' "$PWD") || dir=""
+  # X, next to the user's folder, has the copies apps make of themselves
+  for path in "$SYSTEM_TMP"/* "$SYSTEM_TMP"/.[!.]* ${dir:+"$dir"/* "$dir"/.[!.]* "${dir%/*}/X"/*}; do
+    # Sessions of Claude Code have an item of their own
+    [[ -e "$path" && ! -L "$path" && -O "$path" && "$path" != *[[:cntrl:]]* ]] || continue
+    grep -qxF -- "$path" <<< "$CLAUDE_ROOTS" || candidates+=("$path")
+  done
+  [[ ${#candidates[@]} -gt 0 ]] || return 0
+  load_open_files
+  while IFS=$'\t' read -r kb path; do
+    clones=$(find_clones "$path")
+    own=$((kb > clones ? kb - clones : 0))
+    note=""
+    [[ $clones -lt $MIN_LIST_KB ]] || note="$(human_bytes $((clones * 1024))) more are clones, which take no space"
+    printf '  %8s  %s%s\n' "$(human_bytes $((own * 1024)))" "$path" "${note:+  $C_DIM($note)$C_RESET}"
+    if [[ "${path##*/}" == *.code_sign_clone ]]; then
+      note "            The browser clones itself here at each start. It isn't worth deleting."
+      continue
+    fi
+    [[ $own -ge $MIN_LIST_KB ]] || continue
+    problem=$(temp_problem "$path")
+    shell_safe "$path" || problem="Its name has special characters"
+    cmd="rm -rf \"$path\"  # make sure you don't need it: it isn't a cache"
+    [[ -z "$problem" ]] || cmd="# $problem. When you don't need it anymore, delete $path"
+    register_opp $((own * 1024)) "REVIEW" "$path" "Temporary: ${path##*/}" "$cmd"
+  done < <(du -xsk "${candidates[@]}" 2>/dev/null | sort -rn | awk -F'\t' -v min="$MIN_LIST_KB" '$1 >= min')
+}
+
 # --- Xcode / iOS (macOS) ------------------------------------------------------
+
+# Simulator runtimes that are disk images, as "bytes<TAB>name". du on the folder
+# where they are mounted counts what is inside, twice the size of the image.
+# An image shared by two runtimes counts once.
+simulator_images() {
+  local list id
+  command -v plutil >/dev/null 2>&1 || return 0
+  list=$(xcrun simctl runtime list -j 2>/dev/null) || return 0
+  while IFS= read -r id; do
+    [[ -n "$id" ]] || continue
+    printf '%s\t%s\t%s\n' "$(plutil -extract "$id.path" raw - <<< "$list" 2>/dev/null)" \
+      "$(plutil -extract "$id.sizeBytes" raw - <<< "$list" 2>/dev/null)" \
+      "$(plutil -extract "$id.runtimeIdentifier" raw - <<< "$list" 2>/dev/null)"
+  done <<< "$(grep -oE '^  "[0-9A-Fa-f-]{36}" *:' <<< "$list" | grep -oE '[0-9A-Fa-f-]{36}')" \
+    | awk -F'\t' -v OFS='\t' '$2 ~ /^[0-9]+$/ && !seen[$1]++ { sub(/.*\.SimRuntime\./, "", $3); print $2, $3 }'
+}
 
 # section_if body: without ~/Library/Developer, prints nothing
 section_dev_xcode() {
@@ -1641,8 +2283,6 @@ if [[ -d "$HOME/Library/Developer" ]]; then
       case "$sub" in
         Xcode/DerivedData)
           risk=SAFE;     cmd='rm -rf "$HOME/Library/Developer/Xcode/DerivedData"/*' ;;
-        Xcode/Archives)
-          risk=REVIEW;   cmd='# Xcode → Window → Organizer → delete old archives' ;;
         Xcode/iOS\ DeviceSupport|Xcode/macOS\ DeviceSupport)
           risk=MODERATE; cmd='# symbols regenerate when the device reconnects; old versions are fine to delete' ;;
         CoreSimulator/Devices)
@@ -1654,7 +2294,8 @@ if [[ -d "$HOME/Library/Developer" ]]; then
         *)
           risk=REVIEW;   cmd="# review manually: $p" ;;
       esac
-      register_opp "${bs:-0}" "$risk" "$p" "Xcode/$sub" "$cmd"
+      # section_archives registers the archives
+      [[ "$sub" == Xcode/Archives ]] || register_opp "${bs:-0}" "$risk" "$p" "Xcode/$sub" "$cmd"
     fi
   done
 
@@ -1712,6 +2353,11 @@ if [[ -d "$HOME/Library/Developer" ]]; then
     "/Library/Developer/CoreSimulator/Volumes"
   )
   has_any_runtime_dir=0
+  runtime_images=$(simulator_images)
+  if [[ -n "$runtime_images" ]]; then
+    has_any_runtime_dir=1
+    runtime_locations=("/Library/Developer/CoreSimulator/Profiles/Runtimes")
+  fi
   for loc in "${runtime_locations[@]}"; do
     [[ -d "$loc" ]] && has_any_runtime_dir=1
   done
@@ -1720,13 +2366,19 @@ if [[ -d "$HOME/Library/Developer" ]]; then
     out ""
     out "  ${C_BOLD}Simulator runtimes${C_RESET} ${C_DIM}(in /Library, outside the home):${C_RESET}"
 
-    total_runtime_bytes=0
+    if [[ -n "$runtime_images" ]]; then
+      total_runtime_bytes=0
+      while IFS=$'\t' read -r bs name; do
+        total_runtime_bytes=$((total_runtime_bytes + bs))
+        out "    $(printf '%8s' "$(human_bytes "$bs")")  $name"
+      done <<< "$runtime_images"
+      register_opp "$total_runtime_bytes" "MODERATE" "" "Simulator runtimes" "# Xcode → Settings → Platforms; or 'xcrun simctl runtime delete <id>'"
+    fi
     for loc in "${runtime_locations[@]}"; do
       if [[ -d "$loc" ]]; then
         # Measures in KB with a spinner (a single call), then derives the human-readable size
         bs=$(run_spun "measuring $loc..." du -sk "$loc" 2>/dev/null | awk '{print $1*1024}')
         sz=$(human_bytes "${bs:-0}")
-        total_runtime_bytes=$((total_runtime_bytes + ${bs:-0}))
         out "    $(printf '%8s' "$sz")  $loc"
         register_opp "${bs:-0}" "MODERATE" "$loc" "Simulator runtimes in $loc" "# Xcode → Settings → Platforms; or 'xcrun simctl runtime delete <id>'"
       fi
@@ -1785,6 +2437,61 @@ if [[ -d "$HOME/Library/Developer" ]]; then
   out "    ${C_BOLD}xcrun simctl runtime delete --notUsedSinceDays 30${C_RESET}     ${C_DIM}# runtimes idle for 30+ days${C_RESET}"
 fi
 
+}
+
+archive_info() { plutil -extract "$2" raw "$1/Info.plist" 2>/dev/null; }
+
+# Archives (paths on stdin) as rows with: KB that go when only the dSYMs stay,
+# what to do (newest, nosyms or ok), app, date, version and path. Grouped by
+# app, the newest first. Without an app or a date, an archive has no row.
+archive_rows() {
+  local path app date all syms state
+  while IFS= read -r path; do
+    [[ -d "$path" && ! -L "$path" && "$path" != *[[:cntrl:]]* ]] || continue
+    app=$(archive_info "$path" ApplicationProperties.CFBundleIdentifier) || continue
+    date=$(archive_info "$path" CreationDate) || continue
+    all=$(du -sk "$path" 2>/dev/null | cut -f1)
+    syms=$(du -sk "$path/dSYMs" 2>/dev/null | cut -f1)
+    state=ok
+    [[ -n "$(find "$path/dSYMs" -maxdepth 1 -name '*.dSYM' 2>/dev/null | sed -n 1p)" ]] || state=nosyms
+    printf '%s\t%s\t%s\t%s\t%s (%s)\t%s\n' "$((${all:-0} - ${syms:-0}))" "$state" "$app" "$date" \
+      "$(archive_info "$path" ApplicationProperties.CFBundleShortVersionString)" \
+      "$(archive_info "$path" ApplicationProperties.CFBundleVersion)" "$path"
+  done | sort -t$'\t' -k3,3 -k4,4r | awk -F'\t' -v OFS='\t' '!seen[$3]++ { $2 = "newest" } { print }'
+}
+
+# "<how many> <KB>" of the rows that can go, in the whole file or below a folder
+archives_total() {
+  DIR="${1:-}/" awk -F'\t' '$2 == "ok" && index($6, ENVIRON["DIR"]) == 1 { n++; s += $1 } END { print n + 0, s + 0 }' "$ARCHIVES_FILE"
+}
+
+# section_if body: Xcode's own archives and the ones the project scan found
+section_archives() {
+  local dir="$HOME/Library/Developer/Xcode/Archives" list app count kb newest rest=0
+  list=$(cat "$ARCHIVES_FILE")
+  if [[ $PROJECTS_ONLY -eq 0 && -d "$dir" ]]; then
+    list+=$'\n'"$(find "$dir" -name '*.xcarchive' -prune -print 2>/dev/null)"
+    rest=$(du -sk "$dir" 2>/dev/null | cut -f1)
+  fi
+  : > "$ARCHIVES_FILE"
+  if command -v plutil >/dev/null 2>&1 && xcrun -f dwarfdump >/dev/null 2>&1; then
+    archive_rows <<< "$list" > "$ARCHIVES_FILE"
+  fi
+  while IFS=$'\t' read -r app count newest kb; do
+    printf '  %8s  %s: %d older archive(s), without counting the dSYMs  %s(newest: %s)%s\n' \
+      "$(human_bytes $((kb * 1024)))" "$app" "$count" "$C_DIM" "$newest" "$C_RESET"
+  done < <(awk -F'\t' -v OFS='\t' '
+    $2 == "newest" { newest[$3] = $5 ", " substr($4, 1, 10) } $2 == "ok" { n[$3]++; s[$3] += $1 }
+    END { for (app in n) print app, n[app], newest[app], s[app] }' "$ARCHIVES_FILE" | sort -t$'\t' -k4,4rn)
+  read -r count kb <<< "$(archives_total)"
+  if [[ $count -gt 0 ]]; then
+    note "The dSYMs are what crash reports need. The newest archive of each app always stays whole."
+    register_opp $((kb * 1024)) REVIEW "" "$(picker_desc "$ARCHIVES_ACTION" "$count")" "$ARCHIVES_ACTION"
+  fi
+  read -r count kb <<< "$(archives_total "$dir")"
+  # Without a path: the item above is about a part of the same folder
+  register_opp $(((${rest:-0} - kb) * 1024)) REVIEW "" "Xcode/Archives$([[ $count -eq 0 ]] || echo ": the rest")" \
+    "# Xcode → Window → Organizer → delete old archives"
 }
 
 # section_if body: without backups, prints nothing
@@ -1963,13 +2670,23 @@ fi
 
 if [[ $docker_running -eq 1 ]]; then
   out "  ${C_DIM}docker system df:${C_RESET}"
-  docker system df 2>/dev/null | sed 's/^/    /'
-  out ""
-  # The table's RECLAIMABLE column is what prune would free
-  docker_total_bytes=$(container_df_bytes docker Reclaimable)
-  register_opp "${docker_total_bytes:-0}" "REVIEW" "" "Docker (reclaimable images/containers/volumes)" "docker system prune -a --volumes  # CAREFUL: deletes unattached volumes"
-  out "  ${C_GREEN}To clean unused images, networks and build cache:${C_RESET}"
-  out "    ${C_BOLD}docker system prune -a --volumes${C_RESET}   ${C_RED}# careful: deletes unattached volumes${C_RESET}"
+  docker_df_failed=0
+  if container_df docker Docker; then
+    out ""
+    if docker_list=$(docker_items); then
+      while IFS=$'\t' read -r bytes risk desc cmd; do
+        [[ ${bytes:-0} -gt 0 ]] || continue
+        printf '  %8s  %s  %s[%s]%s\n' "$(human_bytes "$bytes")" "$desc" "$C_DIM" "$risk" "$C_RESET"
+        printf '            %s↳ %s%s\n' "$C_DIM" "$cmd" "$C_RESET"
+        register_opp "$bytes" "$risk" "" "$desc" "$cmd"
+      done <<< "$docker_list"
+    else
+      register_blind "Docker: what each kind of data would free wasn't measured, because 'docker system df -v' failed"
+    fi
+  else
+    docker_df_failed=1
+  fi
+  dead_containers "$docker_df_failed"
 elif [[ $has_orbstack -eq 1 ]]; then
   out "  ${C_YELLOW}⚠ OrbStack is installed but not running.${C_RESET}"
   out "  ${C_DIM}Containers/images/volumes may be taking up a lot of space.${C_RESET}"
@@ -2005,22 +2722,23 @@ if [[ $OS == linux ]]; then
   docker_risk="REVIEW"; [[ $docker_running -eq 1 ]] && docker_risk="-"
   podman_risk="REVIEW"; [[ $has_podman -eq 1 ]] && podman_risk="-"
   sys_report_dir /var/lib/docker "$docker_risk" "Docker (/var/lib/docker: images, volumes, build cache)" \
-    "docker system prune -a --volumes  # CAREFUL: deletes unattached volumes"
+    "docker system prune -a  # with the daemon running; it leaves the volumes"
   sys_report_dir /var/lib/containerd "$docker_risk" "containerd (/var/lib/containerd: Docker 29+ images)" \
     "docker image prune -a  # with the daemon running"
   sys_report_dir /var/lib/containers "$podman_risk" "Podman (/var/lib/containers)" \
-    "podman system prune -a --volumes"
+    "podman system prune -a"
 fi
 
 # Podman runs without a daemon: it can be queried directly
 if [[ $has_podman -eq 1 ]]; then
   out ""
   out "  ${C_DIM}podman system df:${C_RESET}"
-  podman system df 2>/dev/null | sed 's/^/    /'
-  podman_bytes=$(container_df_bytes podman Reclaimable)
-  register_opp "${podman_bytes:-0}" "REVIEW" "" "Podman (reclaimable images/containers/volumes)" \
-    "podman system prune -a --volumes"
-  out "  ${C_GREEN}To clean up:${C_RESET} ${C_BOLD}podman system prune -a --volumes${C_RESET}"
+  if container_df podman Podman; then
+    podman_bytes=$(container_df_bytes podman Reclaimable "Images|Containers")
+    register_opp "${podman_bytes:-0}" "REVIEW" "" "Podman (reclaimable images/containers)" \
+      "podman system prune -a  # it leaves the volumes; see them with podman volume ls"
+  fi
+  out "  ${C_GREEN}To clean up:${C_RESET} ${C_BOLD}podman system prune -a${C_RESET}"
 fi
 
 }
@@ -2047,6 +2765,7 @@ if [[ $PROJECTS_ONLY -eq 1 ]]; then
   section "Project scan"
   printf '  Folder: %s\n' "$PROJECT_ROOT"
   run_spun "scanning projects..." scan_projects
+  [[ $OS != macos ]] || section_if "Xcode archives" section_archives
   return
 fi
 
@@ -2081,7 +2800,16 @@ fi
 
 # --- Top-level folders of the home ---
 section "Top $TOP_N folders in \$HOME"
-run_spun "scanning \$HOME..." top_children "$HOME" "$TOP_N"
+run_spun "scanning \$HOME..." top_children "$HOME" "$TOP_N" "$HOME_DU" "$HOME_DU_ERRORS"
+
+# --- Where the whole disk went (after the home, to measure it only once) ---
+if [[ $OS == macos ]]; then
+  if [[ $QUICK -eq 0 ]]; then
+    root_map_macos
+  else
+    register_blind "--quick leaves out what the folders outside your home take up"
+  fi
+fi
 
 # --- Downloads ---
 dl_label=$(tilde "$DOWNLOADS_DIR")
@@ -2162,6 +2890,11 @@ fi
 # --- Xcode / iOS (macOS) ---
 if [[ $OS == macos ]]; then
   section_if "~/Library/Developer (Xcode, simulators)" section_dev_xcode
+  if [[ $QUICK -eq 0 ]]; then
+    section_if "Temporary files" section_temp_macos
+  else
+    register_blind "--quick leaves out the temporary folders"
+  fi
   section_if "iPhone/iPad backups (MobileSync)" section_mobilesync
 fi
 
@@ -2265,6 +2998,21 @@ if [[ -d "$cc_projects" ]]; then
   fi
 fi
 
+if [[ $QUICK -eq 1 ]]; then
+  [[ -z "$CLAUDE_ROOTS" ]] || register_blind "--quick: the temporary files of Claude Code sessions weren't measured"
+else
+  scan_claude_sessions
+  if [[ -s "$SESSIONS_FILE" ]]; then
+    out ""
+    note "Temporary files of Claude Code sessions:"
+    while IFS=$'\t' read -r kb p; do
+      printf "  %8s  %s\n" "$(human_bytes $((kb * 1024)))" "$p"
+    done < "$SESSIONS_FILE"
+    read -r cc_n cc_kb <<< "$(awk '{ s += $1 } END { print NR, s }' "$SESSIONS_FILE")"
+    register_opp $((cc_kb * 1024)) "$(picker_risk "$SESSIONS_ACTION")" "" "$(picker_desc "$SESSIONS_ACTION" "$cc_n")" "$SESSIONS_ACTION"
+  fi
+fi
+
 if [[ $DETAIL -eq 0 ]]; then
   out ""
   note "Run with --detail to see the breakdown and commands per subfolder."
@@ -2290,6 +3038,7 @@ if [[ $QUICK -eq 0 ]]; then
 else
   register_blind "--quick: node_modules, builds, worktrees and files >1 GB across \$HOME weren't scanned"
 fi
+[[ $OS != macos ]] || section_if "Xcode archives" section_archives
 
 # --- Huge stray files in ~ ---
 if [[ $QUICK -eq 0 ]]; then
@@ -2310,16 +3059,22 @@ IT_BYTES=() IT_RISK=() IT_PATH=() IT_DESC=() IT_CMD=() IT_DONE=() IT_SHARED=()
 SUM_SAFE=0 SUM_MODERATE=0 SUM_REVIEW=0
 SMALL_STATS=""   # "risk<TAB>count<TAB>bytes" of the items below MIN_SUMMARY_BYTES
 
+# The rows of every picker
+picker_rows() {
+  local action
+  for action in "${PICKERS[@]}"; do cat "$(picker_file "$action")"; done
+}
+
 # Project folders stay selectable even inside another item such as Downloads.
 # Its remaining bytes belong to that item. Measure its covered folders together
 # so hard links within the parent are deducted only once.
 account_project_paths() {
-  if [[ ! -s "$NODE_MODULES_FILE" && ! -s "$BUILDS_FILE" ]]; then
+  local projects=() bytes risk path desc cmd project covered kb
+  while IFS=$'\t' read -r kb project; do projects+=("$project"); done < <(picker_rows)
+  if [[ -z "${projects[0]:-}" ]]; then
     cat "$OPPS_FILE"
     return
   fi
-  local projects=() bytes risk path desc cmd project covered kb
-  while IFS=$'\t' read -r kb project; do projects+=("$project"); done < <(cat "$NODE_MODULES_FILE" "$BUILDS_FILE")
   while IFS=$'\037' read -r bytes risk path desc cmd; do
     if [[ -n "$path" && "$risk" != TWEAK ]]; then
       covered=""
@@ -2371,16 +3126,16 @@ build_items() {
   # twice); the small ones become a statistic, the rest become items. \037 as
   # separator: read would collapse consecutive tabs, and the path may be empty.
   kept=$(sort -t$'\t' -k1,1nr <<< "$kept" | awk -F'\t' '!seen[$4]++')
-  SMALL_STATS=$(awk -F'\t' -v min="$MIN_SUMMARY_BYTES" -v deps="$NODE_MODULES_ACTION" -v builds="$BUILDS_ACTION" '
-    $2 != "TWEAK" && $5 != deps && $5 != builds && $1 < min { n[$2]++; b[$2] += $1 }
+  SMALL_STATS=$(awk -F'\t' -v min="$MIN_SUMMARY_BYTES" '
+    $2 != "TWEAK" && $5 !~ /^# Choose .* in the interactive menu/ && $1 < min { n[$2]++; b[$2] += $1 }
     END { for (r in n) printf "%s\t%d\t%.0f\n", r, n[r], b[r] }
   ' <<< "$kept")
   while IFS=$'\037' read -r g bytes risk path desc cmd; do
     [[ -n "$risk" ]] || continue
     IT_BYTES+=("$bytes"); IT_RISK+=("$risk"); IT_PATH+=("$path")
     IT_DESC+=("$desc"); IT_CMD+=("$cmd"); IT_DONE+=(0); IT_SHARED+=(0)
-  done < <(awk -F'\t' -v OFS=$'\037' -v min="$MIN_SUMMARY_BYTES" -v deps="$NODE_MODULES_ACTION" -v builds="$BUILDS_ACTION" '
-      $2 != "TWEAK" && $5 != deps && $5 != builds && $1 < min { next }
+  done < <(awk -F'\t' -v OFS=$'\037' -v min="$MIN_SUMMARY_BYTES" '
+      $2 != "TWEAK" && $5 !~ /^# Choose .* in the interactive menu/ && $1 < min { next }
       { g = ($2 == "SAFE") ? 1 : ($2 == "MODERATE") ? 2 : ($2 == "REVIEW") ? 3 : 4
         print g, $1, $2, $3, $4, $5 }
     ' <<< "$kept" | sort -s -t$'\037' -k1,1n)
@@ -2472,10 +3227,28 @@ free_delta() {
   printf '  %sFree now (%s): %s (%s)%s\n' "$C_BOLD" "$1" "$(human_bytes "$((after * 1024))")" "$change" "$C_RESET"
 }
 
+# How much of these files (separated by NUL) is in blocks that some other file
+# also uses. No command of macOS says it, but the system can: this is
+# getattrlist(2) with ATTR_CMNEXT_PRIVATESIZE, through the perl it comes with.
+# Two clones that go together count as shared: the estimate errs on the low side.
+apfs_shared_kb() {
+  [[ -x /usr/bin/perl ]] || { echo 0; return; }
+  # shellcheck disable=SC2016  # perl variables
+  /usr/bin/perl -0 -ne '
+    chomp; my @st = lstat or next;
+    my $used = $st[12] * 512;
+    # struct attrlist: 5 groups, only forkattr set; the answer is a length and an off_t
+    my ($ask, $answer) = (pack("SSL5", 5, 0, 0, 0, 0, 0, 0x8), "\0" x 16);
+    syscall(220, $_, $ask, $answer, 16, 0x21) == 0 or next;
+    my $own = unpack("q", substr($answer, 4, 8));
+    $shared += $used - $own if $own >= 0 && $own < $used;
+    END { printf "%d\n", $shared / 1024 }' 2>/dev/null
+}
+
 # shared_kb <folder>... — how much of these folders may stay on disk after they
-# are deleted, because something else uses the same data: hard links and, on
-# Btrfs, clones and snapshots (mise and pnpm install from their cache this way).
-# APFS clones can't be measured, nor Btrfs compression without root.
+# are deleted, because something else uses the same data: hard links, clones and,
+# on Btrfs, snapshots (mise and pnpm install from their cache this way).
+# Btrfs compression can't be measured without root.
 shared_kb() {
   local links clones=0 btrfs
   # "file links blocks": it stays when it has more links than the ones in here
@@ -2484,6 +3257,7 @@ shared_kb() {
     else find "$@" -type f -links +1 -printf '%D:%i %n %b\n' 2>/dev/null; fi \
       | awk '{ here[$1]++; links[$1] = $2; blocks[$1] = $3 }
              END { for (f in here) if (links[f] > here[f]) s += blocks[f]; printf "%.0f\n", s / 2 }')
+  [[ $OS == macos ]] && clones=$(find "$@" -type f -links 1 -print0 2>/dev/null | apfs_shared_kb)
   if [[ $OS == linux && "$(stat -f -c %T "$1" 2>/dev/null)" == btrfs ]] \
      && btrfs=$(btrfs_bin); then
     # Columns: total, exclusive, shared within the set, name
@@ -2864,6 +3638,16 @@ confirm() {
   fi
 }
 
+# confirm_default <question> — Enter means yes. Only for questions where yes
+# is the choice that loses nothing.
+confirm_default() {
+  local ans
+  printf '  %s [Y/n] ' "$1"
+  read -r ans || return 0
+  case "$ans" in n|N|no|No|NO) return 1 ;; esac
+  return 0
+}
+
 # Biggest items inside a directory (for an item's details)
 inner_top() {
   du -sk "$1"/* "$1"/.[!.]* 2>/dev/null | sort -rn | head -5
@@ -2906,7 +3690,7 @@ show_item() {
 
 # Runs the (already confirmed) items by index and shows how much the disk gained
 run_items() {
-  local i code rc main label="disk" expected=0 disks=() cleaned="" kept
+  local i code rc main label="disk" expected=0 disks=() wt problem repo="" branch="" commit="" docker=0 cleaned="" kept
   main=$(main_fs_path)
   if [[ $PROJECTS_ONLY -eq 1 ]]; then
     main="$PROJECT_ROOT"; label=$(tilde "$main")
@@ -2918,26 +3702,63 @@ run_items() {
   for i in "$@"; do
     code=$(cmd_code "${IT_CMD[$i]}")
     out ""
+    wt=""
+    if [[ "${IT_DESC[i]}" == "Temporary: "* ]]; then
+      # A program may have started to use it since the scan
+      load_open_files
+      problem=$(temp_problem "${IT_PATH[i]}")
+      if [[ -n "$problem" ]]; then
+        printf '  %s⚠ %s was kept. %s.%s\n' "$C_YELLOW" "${IT_PATH[i]}" "$problem" "$C_RESET"
+        continue
+      fi
+    fi
+    if [[ "$code" == "git -C "*" worktree remove "* ]]; then
+      # Things may have changed since the scan
+      wt="${IT_PATH[i]}"
+      load_open_files
+      problem=$(worktree_problem "$wt")
+      if [[ -n "$problem" ]]; then
+        printf '  %s⚠ %s was kept. %s.%s\n' "$C_YELLOW" "$(tilde "$wt")" "$problem" "$C_RESET"
+        continue
+      fi
+      repo=$(worktree_main "$wt")
+      branch=$(wt_git "$wt" symbolic-ref -q HEAD)
+      commit=$(wt_git "$wt" rev-parse HEAD)
+    fi
     printf '  %s$ %s%s\n' "$C_BOLD" "$code" "$C_RESET"
     kept="?"   # asked before: the folder may be gone afterwards
     [[ $OS == linux ]] && kept=$(snapshots_of "$(item_place "$i")")
     if [[ "$code" == sudo\ * ]]; then bash -c "$code"; else as_home_owner bash -c "$code"; fi
     rc=$?
     if [[ $rc -eq 0 ]]; then
-      # Tweaks free space later, and an upper bound promises nothing
-      if [[ "${IT_RISK[i]}" != TWEAK ]] && ! is_upper_bound "${IT_CMD[i]}"; then
+      # Tweaks free space later, and an upper bound promises nothing,
+      # and on macOS Docker frees space inside its own disk image
+      [[ "$code" == docker\ * ]] && docker=1
+      if [[ "${IT_RISK[i]}" != TWEAK && ! ( $OS == macos && "$code" == docker\ * ) ]] && ! is_upper_bound "${IT_CMD[i]}"; then
         expected=$((expected + IT_BYTES[i] - IT_SHARED[i]))
         cleaned+="${IT_BYTES[i]}"$'\t'"${IT_SHARED[i]}"$'\t'"$kept"$'\n'
       fi
       set_item_bytes "$i" 0
       IT_DONE[i]=1
       printf '  %s✓ %s%s\n' "$C_GREEN" "${IT_DESC[$i]}" "$C_RESET"
+      if [[ -n "$wt" && -n "$branch" ]]; then
+        if [[ "$(wt_git "$repo" rev-parse -q --verify "$branch")" == "$commit" ]]; then
+          note "    The branch ${branch#refs/heads/} is still at ${commit:0:9}."
+        else
+          printf '  %s⚠ The branch %s is not at %s anymore. To bring it back: git branch <name> %s%s\n' \
+            "$C_YELLOW" "${branch#refs/heads/}" "${commit:0:9}" "$commit" "$C_RESET"
+        fi
+      fi
     else
       printf '  %s✗ %s — exited with code %d%s\n' "$C_RED" "${IT_DESC[$i]}" "$rc" "$C_RESET"
     fi
   done
   out ""
   report_gain "$expected" "$cleaned" "${disks[@]}"
+  if [[ $docker -eq 1 ]]; then
+    [[ $OS != macos ]] || note "  Docker keeps its data in a disk image, which may take a while to shrink and give the space back."
+    refresh_docker_items
+  fi
   refresh_project_items
   return 0
 }
@@ -2946,12 +3767,23 @@ run_items() {
 # literal directory entry. Reject symlink swaps and recheck build markers.
 enter_project_parent() {
   local path="$1" action="$2" parent="${1%/*}" root="${PROJECT_ROOT%/}" leaf="${1##*/}" expected
+  if [[ "$action" == "$SESSIONS_ACTION" ]]; then
+    is_claude_session "$path" && cd -P -- "$parent" && [[ "$PWD" == "$parent" && -d "$leaf" && ! -L "$leaf" ]]
+    return
+  fi
   [[ "$path" == "$root/"* ]] || return 1
   cd -P -- "${parent:-/}" || return 1
   expected="${PROJECT_PHYSICAL_ROOT%/}${parent#"$root"}"
   [[ "$PWD" == "${expected:-/}" ]] || return 1
-  [[ -d "$leaf" && ! -L "$leaf" ]] || return 1
-  if [[ "$action" == "$NODE_MODULES_ACTION" ]]; then
+  [[ -e "$leaf" && ! -L "$leaf" ]] || return 1
+  if [[ "$action" == "$NATIVE_ACTION" ]]; then
+    [[ "${PWD##*/}" == build || "${PWD##*/}" == builds ]] && native_project "${PWD%/*}"
+    return
+  fi
+  [[ -d "$leaf" ]] || return 1
+  if [[ "$action" == "$DERIVED_ACTION" ]]; then
+    is_derived_data "$leaf"
+  elif [[ "$action" == "$NODE_MODULES_ACTION" ]]; then
     [[ "$leaf" == node_modules ]]
   else
     case "$leaf" in
@@ -2960,6 +3792,132 @@ enter_project_parent() {
       *) return 1 ;;
     esac
   fi
+}
+
+# Small files of a build whose content is nowhere in the repository, separated
+# by NUL: a probe script, a saved game, notes. Known build output is skipped.
+# When git can't tell, every one of them counts.
+small_unsaved() {
+  local dir="${1%/*}" files=() file states state i=0
+  while IFS= read -r -d '' file; do
+    # git reads one path per line
+    if [[ "$file" == *$'\n'* ]]; then printf '%s\0' "$file"; else files+=("$file"); fi
+  done < <(find "$1" \( -name .git -o -name .godot -o -name .gradle -o -name node_modules -o -name __pycache__ \
+      -o -name DerivedData -o -name '*.noindex' -o -name SDKExplicitPrecompiledModules -o -name intermediates \
+      -o -name '*.app' -o -name '*.xcarchive' -o -name '*.framework' -o -name '*.xcframework' -o -name '*.dSYM' \
+      -o -name '*.o' -o -name '*.d' -o -name '*.class' -o -name '*.dex' -o -name '*.pcm' \) -prune -o \
+      -type f -size +0 -size -2049 -print0 2>/dev/null)
+  [[ -n "${files[0]:-}" ]] || return 0
+  # Absolute paths: git resolves the relative ones from the root of the repository
+  states=$(printf '%s\n' "${files[@]}" \
+    | as_home_owner git -C "$dir/" hash-object --no-filters --stdin-paths 2>/dev/null \
+    | as_home_owner env GIT_NO_LAZY_FETCH=1 git -C "$dir/" cat-file --batch-check='%(objecttype)' 2>/dev/null)
+  if [[ $(grep -c . <<< "$states") -ne ${#files[@]} ]]; then
+    printf '%s\0' "${files[@]}"
+    return 0
+  fi
+  while IFS= read -r state; do
+    [[ "$state" == blob ]] || printf '%s\0' "${files[i]}"
+    i=$((i + 1))
+  done <<< "$states"
+}
+
+# Copies the small unsaved files of the builds to kept/, next to them, and
+# compares each copy. When anything goes wrong it undoes the copies and fails.
+# keep_small_files <build>...
+keep_small_files() {
+  local build dest file target made=() n=0 failed=""
+  for build in "$@"; do
+    dest="${build%/*}/kept"
+    if [[ -L "$dest" || -e "$dest/${build##*/}" || -L "$dest/${build##*/}" ]]; then
+      printf '  %s✗ %s already exists.%s\n' "$C_RED" "$(tilde "$dest/${build##*/}")" "$C_RESET"
+      return 1
+    fi
+  done
+  for build in "$@"; do
+    dest="${build%/*}/kept/${build##*/}"
+    while IFS= read -r -d '' file; do
+      target="$dest${file#"$build"}"
+      [[ "${made[${#made[@]}-1]:-}" == "$dest" ]] || made+=("$dest")
+      if ! as_home_owner mkdir -p -- "${target%/*}" || ! as_home_owner cp -p -- "$file" "$target" ||
+         ! cmp -s -- "$file" "$target"; then
+        failed="$file"
+        break 2
+      fi
+      n=$((n + 1))
+    done < <(small_unsaved "$build")
+  done
+  if [[ -n "$failed" ]]; then
+    printf '  %s✗ Could not copy %s%s\n' "$C_RED" "$(tilde "$failed")" "$C_RESET"
+    as_home_owner rm -rf -- "${made[@]}"
+    return 1
+  fi
+  [[ $n -gt 0 ]] || return 0
+  printf '  %s✓ Kept %d small file(s) in %s%s\n' "$C_GREEN" "$n" "$(tilde "${made[0]%/*}")" "$C_RESET"
+  if as_home_owner git -C "${made[0]%/*}" check-ignore -q . 2>/dev/null; then
+    note "    git ignores that folder. Move out of it what you want in the repository."
+  fi
+}
+
+# Lists the files that running programs have open, once for all the folders to
+# check. OPEN_KNOWN stays 0 when lsof is missing or fails: then nobody knows,
+# which is not the same as "nothing is open".
+OPEN_KNOWN=0
+load_open_files() {
+  local args=(-nP -w -Fn) line list backslash=$'\\'
+  OPEN_KNOWN=0
+  : > "$OPEN_FILE"
+  command -v lsof >/dev/null 2>&1 || return 0
+  [[ $EUID -eq 0 ]] || args+=(-u "$EUID")
+  list=$(lsof "${args[@]}" 2>/dev/null) || return 0
+  list=$(printf '%s\n' "$list" | sed -n 's|^n/|/|p')
+  # lsof writes what the locale can't print as \xNN, and a backslash as \\
+  { printf '%s\n' "$list" | grep -vF "$backslash"
+    printf '%s\n' "$list" | grep -F "$backslash" | while IFS= read -r line; do printf '%b\n' "$line"; done
+  } | grep '^/' > "$OPEN_FILE"
+  [[ -s "$OPEN_FILE" ]] && OPEN_KNOWN=1
+  return 0
+}
+
+# Does a running program have this folder, or something in it, open?
+folder_in_use() {
+  local parent
+  parent=$(CDPATH='' cd -P -- "${1%/*}/" 2>/dev/null && printf '%s' "$PWD") || return 1
+  # The macOS disk usually ignores case, and the path may have been typed
+  DIR="${parent%/}/${1##*/}" awk -v nocase="$([[ $OS == macos ]] && echo 1)" '
+    BEGIN { dir = ENVIRON["DIR"]; if (nocase) dir = tolower(dir) }
+    { file = nocase ? tolower($0) : $0
+      if (file == dir || index(file, dir "/") == 1) { found = 1; exit } }
+    END { exit !found }' "$OPEN_FILE"
+}
+
+# Why git says this folder isn't disposable (nothing when it is)
+git_problem() {
+  local parent="${1%/*}" dir tracked
+  dir=$(CDPATH='' cd -P -- "$parent/" 2>/dev/null && printf '%s' "$PWD") || return 0
+  while [[ -n "$dir" && ! -e "$dir/.git" ]]; do dir=${dir%/*}; done
+  [[ -n "$dir" || -e /.git ]] || return 0   # not in a repository
+  if ! command -v git >/dev/null 2>&1 ||
+     ! tracked=$(as_home_owner git --literal-pathspecs -C "$parent/" ls-files -- "${1##*/}" 2>/dev/null | sed -n 1p); then
+    echo "couldn't ask git whether it holds tracked files"
+  elif [[ -n "$tracked" ]]; then
+    echo "holds files tracked by git"
+  fi
+}
+
+# check_folder <path> <action> — can this folder of a picker be deleted now?
+# Fails with the reason in PROBLEM. Call load_open_files first.
+PROBLEM=""
+check_folder() {
+  PROBLEM=""
+  if ! (enter_project_parent "$1" "$2"); then PROBLEM="moved or changed since the scan"
+  elif folder_in_use "$1"; then PROBLEM="in use by a running program"
+  else PROBLEM=$(git_problem "$1"); fi
+  if [[ -z "$PROBLEM" && "$2" == "$NATIVE_ACTION" && -n "$(find "$1" -name .git -prune -print 2>/dev/null | sed -n 1p)" ]]; then
+    PROBLEM="holds a git repository"
+  fi
+  [[ -n "$PROBLEM" || "$2" != "$SESSIONS_ACTION" ]] || PROBLEM=$(session_problem "$1")
+  [[ -z "$PROBLEM" ]]
 }
 
 remove_project_folder() (
@@ -3028,6 +3986,29 @@ project_context() {
   fi
 }
 
+# What the picker says about a folder, below its name
+picker_context() {
+  local packages repos dirty unpushed
+  if [[ "$2" == "$SESSIONS_ACTION" ]]; then
+    read -r repos dirty unpushed <<< "$(unsaved_repos "$1")"
+    [[ $repos -gt 0 ]] || return 0
+    if [[ $((dirty + unpushed)) -eq 0 ]]; then
+      note "         Git: $repos repositories, nothing unsaved"
+    else
+      printf '         %sGit: %d repositories, %d with uncommitted changes, %d with commits on no remote%s\n' \
+        "$C_YELLOW" "$repos" "$dirty" "$unpushed" "$C_RESET"
+    fi
+  elif [[ "$2" == "$DERIVED_ACTION" ]]; then
+    packages=$(find "$1/Build/Products" -maxdepth 2 -name '*.app' -prune 2>/dev/null | sed 's|.*/||' | sort -u | paste -s -d , -)
+    [[ -z "$packages" ]] || printf '         %sHolds built apps: %s%s\n' "$C_YELLOW" "${packages//,/, }" "$C_RESET"
+  elif [[ "$2" == "$NATIVE_ACTION" ]]; then
+    packages=$(release_packages "$1")
+    [[ -z "$packages" ]] || printf '         %sHolds packages: %s%s\n' "$C_YELLOW" "$packages" "$C_RESET"
+  else
+    project_context "$1"
+  fi
+}
+
 set_item_bytes() {
   local i="$1" bytes="$2" delta
   delta=$((bytes - IT_BYTES[i]))
@@ -3042,11 +4023,10 @@ set_item_bytes() {
 # Refresh only the original candidates. Keep menu numbers stable, including
 # when the user selected several actions in the same prompt.
 refresh_project_items() {
-  local action file remaining kb path sizes i kind count bytes
-  [[ -s "$NODE_MODULES_FILE" || -s "$BUILDS_FILE" ]] || return 0
-  for file in "$NODE_MODULES_FILE" "$BUILDS_FILE"; do
-    action="$NODE_MODULES_ACTION"
-    [[ "$file" == "$BUILDS_FILE" ]] && action="$BUILDS_ACTION"
+  local action file remaining kb path sizes i n count bytes
+  [[ -n "$(picker_rows)" ]] || return 0
+  for action in "${PICKERS[@]}"; do
+    file=$(picker_file "$action")
     remaining=""
     while IFS=$'\t' read -r kb path; do
       (enter_project_parent "$path" "$action") && remaining+="$path"$'\n'
@@ -3055,29 +4035,204 @@ refresh_project_items() {
   done
   sizes=$(project_group_sizes)
   for ((i=0; i<${#IT_CMD[@]}; i++)); do
-    case "${IT_CMD[i]}" in
-      "$NODE_MODULES_ACTION") kind=node_modules ;;
-      "$BUILDS_ACTION") kind="Build artifacts" ;;
-      *) continue ;;
-    esac
-    read -r count bytes <<< "$(awk -F'\t' -v k="$kind" '$1 == k {print $2, $3}' <<< "$sizes")"
+    is_project_action "${IT_CMD[i]}" && [[ "${IT_CMD[i]}" != "$ARCHIVES_ACTION" ]] || continue
+    for ((n = 0; n < ${#PICKERS[@]}; n++)); do [[ "${PICKERS[n]}" == "${IT_CMD[i]}" ]] && break; done
+    read -r count bytes <<< "$(awk -F'\t' -v n="$n" '$1 == n {print $2, $3}' <<< "$sizes")"
     set_item_bytes "$i" "${bytes:-0}"
-    IT_DESC[i]="$kind: ${count:-0} project folder(s)"
+    IT_DESC[i]=$(picker_desc "${IT_CMD[i]}" "${count:-0}")
     IT_DONE[i]=$(( ${count:-0} == 0 ))
   done
 }
 
+# What Docker can free changes with each cleanup: without a container, its image
+# can go too. The items keep their numbers.
+refresh_docker_items() {
+  local list i cmd line bytes risk desc
+  list=$(docker_items) || return 0
+  for ((i = 0; i < ${#IT_CMD[@]}; i++)); do
+    [[ "${IT_DESC[i]}" == Docker* && "${IT_CMD[i]}" == docker\ * ]] || continue
+    cmd=$(cmd_code "${IT_CMD[i]}")
+    [[ "$cmd" != "docker rm -v "* ]] || cmd="docker rm -v"
+    line=$(awk -F'\t' -v cmd="$cmd" 'index($4 " ", cmd " ") == 1 { print; exit }' <<< "$list")
+    set_item_bytes "$i" 0
+    IFS=$'\t' read -r bytes risk desc cmd <<< "$line"
+    if [[ ${bytes:-0} -gt 0 ]]; then
+      IT_RISK[i]=$risk IT_DESC[i]=$desc IT_CMD[i]=$cmd IT_DONE[i]=0
+      set_item_bytes "$i" "$bytes"
+    else
+      IT_DONE[i]=1
+    fi
+  done
+}
+
+# "older 30" → indexes of the rows whose last change is over 30 days old.
+# parse_age <answer> <last change of each row>...
+parse_age() {
+  local days limit i=0
+  [[ "$1" =~ ^[[:space:]]*older[[:space:]]+0*([0-9]{1,5})[[:space:]]*$ ]] || return 1
+  days=${BASH_REMATCH[1]}
+  shift
+  limit=$(($(date +%s) - days * 86400))
+  while [[ $# -gt 0 ]]; do
+    [[ $1 -gt 0 && $1 -lt $limit ]] && echo "$i"
+    i=$((i + 1))
+    shift
+  done
+}
+
+# "keep 3" → indexes of the archives that aren't among the 3 newest of their
+# app. parse_keep <answer> <position of each one in its app>...
+parse_keep() {
+  local keep i=0
+  [[ "$1" =~ ^[[:space:]]*keep[[:space:]]+0*([1-9][0-9]{0,4})[[:space:]]*$ ]] || return 1
+  keep=${BASH_REMATCH[1]}
+  shift
+  while [[ $# -gt 0 ]]; do
+    [[ $1 -le $keep ]] || echo "$i"
+    i=$((i + 1))
+    shift
+  done
+}
+
+# UUIDs of what is given, one "<uuid> (<architecture>)" per line
+uuids() {
+  xcrun dwarfdump --uuid "$@" 2>/dev/null | awk '$1 == "UUID:" { print $2, $3 }' | sort -u
+}
+
+dsym_uuids() {
+  local list=("$1"/dSYMs/*.dSYM)
+  [[ -e "${list[0]}" ]] && uuids "${list[@]}"
+}
+
+# UUIDs of the app in an archive: its dSYMs are only useful if they have them
+archived_app_uuids() {
+  local app dir name
+  app="$1/Products/$(archive_info "$1" ApplicationProperties.ApplicationPath)" || return 1
+  dir="$app"
+  [[ -f "$dir/Info.plist" ]] || dir="$app/Contents"
+  name=$(archive_info "$dir" CFBundleExecutable) || return 1
+  [[ "$dir" == "$app" ]] || dir="$dir/MacOS"
+  uuids "$dir/$name"
+}
+
+# Replaces an archive with a folder next to it that has its dSYMs and
+# Info.plist. Nothing goes until the copy is checked; $PROBLEM says why not.
+slim_archive() {
+  local path="$1" kept="${1%.xcarchive}.dSYMs" want app
+  PROBLEM=""
+  if [[ "$path" != /*.xcarchive || ! -d "$path" || -L "$path" ]]; then PROBLEM="moved or changed since the scan"; return 1; fi
+  if folder_in_use "$path"; then PROBLEM="in use by a running program"; return 1; fi
+  PROBLEM=$(git_problem "$path")
+  [[ -z "$PROBLEM" ]] || return 1
+  if [[ -e "$kept" || -L "$kept" ]]; then PROBLEM="$(tilde "$kept") already exists"; return 1; fi
+  want=$(dsym_uuids "$path")
+  app=$(archived_app_uuids "$path")
+  if [[ -z "$want" || -z "$app" ]] || grep -qvxF -- "$want" <<< "$app"; then
+    PROBLEM="its dSYMs are not the ones of the app"
+    return 1
+  fi
+  as_home_owner mkdir -- "$kept" || { PROBLEM="could not create $(tilde "$kept")"; return 1; }
+  if as_home_owner cp -Rp "$path/dSYMs" "$path/Info.plist" "$kept/" 2>/dev/null &&
+     diff -rq "$path/dSYMs" "$kept/dSYMs" >/dev/null 2>&1 && cmp -s "$path/Info.plist" "$kept/Info.plist" &&
+     [[ "$(dsym_uuids "$kept")" == "$want" ]]; then
+    as_home_owner rm -rf -- "$path" && [[ ! -e "$path" ]] && return 0
+    PROBLEM="part of it could not be deleted. The dSYMs are in $(tilde "$kept")"
+  else
+    as_home_owner rm -rf -- "$kept"
+    PROBLEM="the copy of the dSYMs does not match"
+  fi
+  return 1
+}
+
+select_archives() {
+  local item="$1" kb state app date version path last="" position=0 line sel i expected=0 count=0
+  local paths=() sizes=() positions=() parent device devices=" " disks=()
+  out ""
+  printf '  %sXcode archives%s\n' "$C_BOLD" "$C_RESET"
+  note "  What stays of each one is a folder next to it, with the dSYMs and Info.plist."
+  while IFS=$'\t' read -r kb state app date version path; do
+    [[ -d "$path" ]] || continue
+    [[ "$app" == "$last" ]] || { position=0; last="$app"; out "  $app"; }
+    position=$((position + 1))
+    if [[ "$state" == ok ]]; then
+      paths+=("$path") sizes+=("$kb") positions+=("$position")
+      printf '  %3d. %10s  %s  %s  %s%s%s\n' "${#paths[@]}" "$(human_bytes $((kb * 1024)))" "${date%%T*}" "$version" \
+        "$C_DIM" "$(tilde "$path")" "$C_RESET"
+    else
+      printf '    -  %10s  %s  %s  %s\n' "" "${date%%T*}" "$version" \
+        "$([[ "$state" == newest ]] && echo "the newest: stays whole" || echo "has no dSYMs")"
+    fi
+  done < "$ARCHIVES_FILE"
+  [[ ${#paths[@]} -gt 0 ]] || { note "  No archive can be reduced now."; return 0; }
+  while :; do
+    printf '  Choose archives (e.g. 1 3-5, or keep 3 to leave the 3 newest of each app whole, Enter to go back): '
+    IFS= read -r line && [[ -n "$line" ]] || return 0
+    if sel=$(parse_keep "$line" "${positions[@]}"); then
+      [[ -z "$sel" ]] || break
+      note "  No app has more than that."
+      continue
+    fi
+    if sel=$(parse_selection "$line" "${#paths[@]}"); then break; fi
+    printf '  Invalid selection. Choose numbers from 1 to %d.\n' "${#paths[@]}"
+  done
+  for i in $sel; do
+    count=$((count + 1))
+    expected=$((expected + sizes[i] * 1024))
+    printf '    %s\n' "$(tilde "${paths[i]}")"
+  done
+  out "  ${C_YELLOW}⚠ You can't export, submit or install these versions again. Only crash reports still work.${C_RESET}"
+  confirm "${C_RED}Keep only the dSYMs of $count archive(s) ($(human_bytes "$expected") less)?${C_RESET}" "yes" || { note "  Nothing was removed."; return 0; }
+  load_open_files
+  [[ $OPEN_KNOWN -eq 1 ]] || \
+    out "  ${C_YELLOW}⚠ Couldn't check which ones are in use (lsof is missing or failed).${C_RESET}"
+  for i in $sel; do
+    path=${paths[i]}
+    parent=${path%/*}
+    device=$(stat -f %d "$parent" 2>/dev/null)
+    if [[ -n "$device" && "$devices" != *" $device "* ]]; then
+      devices+="$device "
+      disks+=("$(tilde "$parent")" "$(avail_kb "$parent")" "$parent")
+    fi
+    if slim_archive "$path"; then
+      printf '  %s✓ Kept only the dSYMs of %s%s\n' "$C_GREEN" "$(tilde "$path")" "$C_RESET"
+    else
+      expected=0   # part of it stays: nothing to compare with
+      printf '  %s⚠ %s was kept: %s%s\n' "$C_YELLOW" "$(tilde "$path")" "$PROBLEM" "$C_RESET"
+    fi
+  done
+  [[ -z "${disks[0]:-}" ]] || report_gain "$expected" "" "${disks[@]}"
+  sel=$(cut -f6 "$ARCHIVES_FILE" | archive_rows)
+  printf '%s\n' "$sel" > "$ARCHIVES_FILE"
+  read -r count kb <<< "$(archives_total)"
+  set_item_bytes "$item" $((kb * 1024))
+  IT_DESC[item]=$(picker_desc "$ARCHIVES_ACTION" "$count")
+  IT_DONE[item]=$((count == 0))
+  printf '  Remaining: %s (%s)\n' "${IT_DESC[item]}" "$(human_bytes "${IT_BYTES[item]}")"
+}
+
 select_project_folders() {
-  local item="$1" action="${IT_CMD[$1]}" file="$NODE_MODULES_FILE" title="Project node_modules"
+  local item="$1" action="${IT_CMD[$1]}" file title ages=() how="1 3-5" packages="" keep="" small size_of
   local paths=() kb path modified line sel i chosen="" available=0 size="size unavailable"
-  local parent device devices=" " disks=() expected=0 chosen_paths=() shared sizes=() cleaned="" kept
-  if [[ "$action" == "$BUILDS_ACTION" ]]; then file="$BUILDS_FILE"; title="Build artifacts"; fi
+  local parent device devices=" " disks=() expected=0 chosen_paths=() shared refused=0 sizes=() cleaned="" kept
+  file=$(picker_file "$action")
+  title=${IT_DESC[item]%%:*}
+  [[ "$action" != "$NODE_MODULES_ACTION" ]] || title="Project node_modules"
   out ""
   printf '  %s%s%s\n' "$C_BOLD" "$title" "$C_RESET"
+  load_open_files
   printf '       %10s  %-10s  %s\n' "Scan size" "Modified" "Folder"
   while IFS=$'\t' read -r kb path; do
-    (enter_project_parent "$path" "$action") || continue
-    if [[ $OS == macos ]]; then
+    [[ -e "$path" ]] || continue
+    if ! check_folder "$path" "$action"; then
+      refused=$((refused + 1))
+      printf '    -  %10s  %-10s  %s\n' "$(human_bytes "$((kb * 1024))")" "" "$(tilde "$path")"
+      printf '         %sKept: %s%s\n' "$C_YELLOW" "$PROBLEM" "$C_RESET"
+      continue
+    fi
+    if [[ "$action" == "$NATIVE_ACTION" || "$action" == "$SESSIONS_ACTION" ]]; then
+      ages+=("$(newest_change "$path")")
+      modified=$(date_of "${ages[available]}")
+    elif [[ $OS == macos ]]; then
       modified=$(stat -f '%Sm' -t '%Y-%m-%d' "$path" 2>/dev/null)
     else
       modified=$(stat -c '%y' "$path" 2>/dev/null)
@@ -3086,16 +4241,23 @@ select_project_folders() {
     available=$((available + 1))
     printf '  %3d. %10s  %-10s  %s\n' "$available" "$(human_bytes "$((kb * 1024))")" \
       "${modified%% *}" "$(tilde "$path")"
-    project_context "$path"
+    picker_context "$path" "$action"
   done < "$file"
+  [[ -z "${ages[0]:-}" ]] || how="1 3-5, or older 30 for days without changes"
   if [[ $available -eq 0 ]]; then
-    note "  No scanned folders remain in this group."
+    if [[ $refused -gt 0 ]]; then note "  None of these folders can be removed now."
+    else note "  No scanned folders remain in this group."; fi
     refresh_project_items
     return 0
   fi
   while :; do
-    printf '  Choose folders (e.g. 1 3-5, Enter to go back): '
+    printf '  Choose folders (e.g. %s, Enter to go back): ' "$how"
     IFS= read -r line && [[ -n "$line" ]] || return 0
+    if [[ -n "${ages[0]:-}" ]] && sel=$(parse_age "$line" "${ages[@]}"); then
+      [[ -z "$sel" ]] || break
+      note "  None is that old."
+      continue
+    fi
     if sel=$(parse_selection "$line" "$available"); then break; fi
     printf '  Invalid selection. Choose numbers from 1 to %d.\n' "$available"
   done
@@ -3104,6 +4266,7 @@ select_project_folders() {
     chosen+="$path"$'\n'
     chosen_paths+=("$path")
     printf '    rm -rf -- %q\n' "$path"
+    [[ "$action" != "$NATIVE_ACTION" || -z "$(release_packages "$path")" ]] || packages=1
   done
   if kb=$(printf '%s' "$chosen" | group_size_kb); then
     expected=$((kb * 1024))
@@ -3118,15 +4281,51 @@ select_project_folders() {
     shared=0
     note "  Files shared with other folders may stay on disk."
   fi
-  confirm "Remove the selected folders ($size)?" || { note "  Nothing was removed."; return 0; }
+  [[ $OPEN_KNOWN -eq 1 ]] || \
+    out "  ${C_YELLOW}⚠ Couldn't check which folders are in use (lsof is missing or failed). Close what uses them first.${C_RESET}"
+  if [[ "$action" == "$SESSIONS_ACTION" && "$(claude_running_since)" != 0 ]]; then
+    out "  ${C_YELLOW}⚠ Claude Code is running. An old session you resumed and left idle doesn't show up as in use.${C_RESET}"
+  fi
+  if [[ "$action" == "$NATIVE_ACTION" ]]; then
+    size_of=(stat -c %s); [[ $OS == macos ]] && size_of=(stat -f %z)
+    small=$(for path in "${chosen_paths[@]}"; do small_unsaved "$path"; done | xargs -0 "${size_of[@]}" 2>/dev/null \
+      | awk '{ bytes += $1 } END { print NR, bytes + 0 }')
+    if [[ ${small% *} -gt 0 ]]; then
+      out "  They hold ${small% *} small file(s) that are not in git ($(human_bytes "${small#* }"))."
+      confirm_default "Copy them to the kept folder next to each build first?" && keep=1
+    fi
+  fi
+  [[ -z "$packages" ]] || \
+    out "  ${C_YELLOW}⚠ Some of them hold packages or archives. A new build may not give you the same ones.${C_RESET}"
+  if [[ "${IT_RISK[item]}" == REVIEW ]]; then
+    confirm "${C_RED}Remove the selected folders ($size)? What you delete won't come back.${C_RESET}" "yes" || { note "  Nothing was removed."; return 0; }
+  else
+    confirm "Remove the selected folders ($size)?" || { note "  Nothing was removed."; return 0; }
+  fi
+  if [[ -n "$keep" ]] && ! keep_small_files "${chosen_paths[@]}"; then
+    note "  Nothing was removed."
+    return 0
+  fi
+  # The answer may have taken a while
+  load_open_files
   for i in $sel; do
     path=${paths[i]}
+    if ! check_folder "$path" "$action"; then
+      expected=0   # part of it stays: nothing to compare with
+      printf '  %s⚠ Could not remove %s: %s%s\n' "$C_YELLOW" "$(tilde "$path")" "$PROBLEM" "$C_RESET"
+      continue
+    fi
     parent=${path%/*}
     parent=${parent:-/}
     if [[ $OS == macos ]]; then device=$(stat -f %d "$parent" 2>/dev/null); else device=$(stat -c %d "$parent" 2>/dev/null); fi
     if [[ -n "$device" && "$devices" != *" $device "* ]]; then
       devices+="$device "
       disks+=("$(tilde "$parent")" "$(avail_kb "$parent")" "$parent")
+    fi
+    if [[ "$action" == "$SESSIONS_ACTION" ]] && ! remove_linked_worktrees "$path"; then
+      expected=0
+      printf '  %s⚠ Could not remove %s: git refused to remove a worktree in it%s\n' "$C_YELLOW" "$(tilde "$path")" "$C_RESET"
+      continue
     fi
     kept="?"
     [[ $OS == linux ]] && kept=$(snapshots_of "$path")
@@ -3155,7 +4354,7 @@ select_items() {
   count=$(printf '%s\n' "$sel" | grep -c .)
   for i in $sel; do
     if is_project_action "${IT_CMD[i]}"; then
-      select_project_folders "$i"
+      if [[ "${IT_CMD[i]}" == "$ARCHIVES_ACTION" ]]; then select_archives "$i"; else select_project_folders "$i"; fi
       count=$((count - 1))
     fi
   done
@@ -3260,6 +4459,7 @@ menu() {
 # MAIN
 # =============================================================================
 
+CLAUDE_ROOTS=$(claude_tmp_roots)   # here: the scan runs in a subshell, and the menu needs it too
 print_header
 if [[ $FULL -eq 1 ]]; then
   full_report | tee "$FULL_OUT"

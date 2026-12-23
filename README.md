@@ -184,8 +184,8 @@ Each section only shows up if it exists on your machine — no Docker installed,
 | **Browsers** | Chrome: HTTP cache, PWAs, `component_crx_cache` | Chrome, Chromium, Brave, Edge, Vivaldi, Firefox (incl. snap and Flatpak) |
 | **Homebrew** | Conservative **and** aggressive dry-runs, with the real gain of each; Cellar size and orphaned dependencies | same, if installed |
 | **Containers** | Docker, OrbStack, Colima, Lima | Docker (incl. `/var/lib/containerd`), Podman |
-| **Dev caches** | `.npm` (npm cache and npx packages apart: `npm cache clean` leaves the second), each pnpm store (with the pnpm version that prunes it, found through `mise` if needed), `.yarn`, `.gradle`, `.m2`, `.cargo`, `.rustup`, `.nvm`, `.bun`, `go/pkg/mod`, `.cocoapods`, `.minikube`, `.vagrant.d`, Claude Code (old versions and transcripts)… | same + `.conda`, `.nv`, pipenv virtualenvs, `pip --user` packages |
-| **Projects** | Selective cleanup of `node_modules`, `.next`, `.nuxt`, `.svelte-kit`, `.turbo`, `.parcel-cache` and Rust/Maven `target/`. Git activity, dependency restore commands and linked worktrees | same |
+| **Dev caches** | `.npm` (npm cache and npx packages apart: `npm cache clean` leaves the second), each pnpm store (with the pnpm version that prunes it, found through `mise` if needed), `.yarn`, `.gradle`, `.m2`, `.cargo`, `.rustup`, `.nvm`, `.bun`, `go/pkg/mod`, `.cocoapods`, `.minikube`, `.vagrant.d`, Claude Code (old versions, transcripts and the temporary files of its sessions)… | same + `.conda`, `.nv`, pipenv virtualenvs, `pip --user` packages |
+| **Projects** | Selective cleanup of `node_modules`, `.next`, `.nuxt`, `.svelte-kit`, `.turbo`, `.parcel-cache` and Rust/Maven `target/`. Old builds in the `build/` and `builds/` of Godot, Xcode, Gradle and Flutter projects, one by one. Git activity, dependency restore commands and linked worktrees | same |
 | **Strays** | Single files > 1 GB | same |
 
 ---
@@ -209,7 +209,7 @@ no app recreates that on its own, only cloning again does.
 The summary also **dedups by containment**: if a folder and one of its subfolders are
 both registered, their bytes count once. No adding up to 400 GB on a 460 GB disk.
 Items under 50 MB collapse into a single line per level ("+5 smaller items").
-Both project pickers stay available even for small folders. If Downloads contains
+The project pickers stay available even for small folders. If Downloads contains
 a project, the summary assigns its dependency and build bytes to the project
 groups and shows the remaining bytes under Downloads.
 
@@ -235,8 +235,8 @@ The contract is short:
   and any command with a blank (`<id>`, `<project>`) show up
   as *manual*: hogspot shows the instruction and runs nothing.
 - **It discounts what wouldn't come back.** When you choose an item, it measures what the
-  folder shares with other files — hard links and, on Btrfs, clones and snapshots — and takes
-  it off the estimate. APFS clones and Btrfs compression can't be measured this way.
+  folder shares with other files — hard links, clones (APFS and Btrfs) and Btrfs snapshots —
+  and takes it off the estimate. Btrfs compression can't be measured this way.
 - **It checks what you really got back.** After cleaning, it waits for the disk to update
   and compares. If the gain is below 80% of the estimate, it says so and points to the likely
   cause. On Btrfs, it only blames snapper's snapshots when they keep the folders you cleaned
@@ -245,20 +245,54 @@ The contract is short:
 - **A tool that doesn't run isn't offered.** If `npm`, `pip` or `go` is missing, or is a
   version manager shim with no version behind it, the item shows up as *manual* with the reason.
 - **Project dependencies and builds require a selection.** The bulk SAFE action
-  skips both pickers. Restore dependencies with the project's package manager.
+  skips the pickers. Restore dependencies with the project's package manager.
+- **It checks project folders twice.** When it lists them and again right before deleting,
+  it leaves out the ones a running program has open (`lsof`), the ones with files tracked
+  by git and the ones that changed since the scan, and says why. Without `lsof`, it warns
+  that it couldn't check.
+- **Old game and app builds are your call.** They are **REVIEW**, chosen one by one, with the
+  date of the last change and a warning on the ones that hold packages (`.ipa`, `.aab`,
+  `.xcarchive`…): a new build may not give you the same signed file. `older 30` picks the
+  ones without changes for 30 days. Before deleting, it offers to copy the small files that
+  aren't in git (scripts, notes, saved states) to a `kept` folder, and compares each copy.
+- **A Claude Code session that may be running stays.** An idle session has no open files, so
+  hogspot also leaves out any session folder created or changed since the oldest Claude Code
+  still running started. For the rest, it counts the git repositories with uncommitted
+  changes or commits on no remote before you choose.
+- **A git worktree goes only when nothing is lost with it.** Local changes, commits on no
+  branch, a lock, a program using it or ignored data (`.env`, `.wrangler/state`, SQLite files)
+  turn it into a *manual* item that says why. It never uses `--force`, and confirms afterwards
+  that the branch is where it was.
+- **Docker goes piece by piece.** Build cache, untagged images, stopped test containers and
+  images without a container are separate items, each with its own risk. Images built on this
+  machine make theirs **REVIEW**. Each volume is an item of its own, and no other command
+  touches volumes you named.
+- **Temporary folders on macOS are not a free-for-all.** What you left in `/private/tmp` and in
+  your own temporary folder is **REVIEW**, and *manual* when it is in use, changed in the last
+  day or holds a git repository. Browser copies there (`code_sign_clone`) are clones that take
+  no space, so they are only explained.
+- **An Xcode archive leaves its dSYMs behind.** Crash reports need them. The menu copies the
+  dSYMs and `Info.plist` to a folder next to the archive, compares the UUIDs with those of the
+  app, and only then deletes it. The newest archive of each app always stays whole, and
+  `keep 3` keeps the 3 newest.
 - **Folder names stay literal in the project picker.** It passes paths as
   arguments. For cleanup commands interpreted by a shell, the menu checks
   registered paths for double quotes, `$`, backticks and backslashes.
 - **Outside a terminal, it only prints.** In a pipe, in CI or with `--no-menu` there is no menu.
 - **No network.** It downloads nothing, sends no telemetry, never asks for your email.
 - **No daemon.** It runs, shows, exits.
-- **2,500 lines of readable bash.** If you don't trust it, [read it](hogspot.sh).
+- **About 4,300 lines of readable bash.** If you don't trust it, [read it](hogspot.sh).
 
 ---
 
 ## 🔑 Permissions
 
 The script runs with no privileges at all — but then it sees less, and it tells you when that happens.
+
+**macOS — the whole disk.** The full report measures every folder of the Data volume and
+compares the total with what macOS says is in use. What is left over goes to "Not counted":
+folders that can't be read, snapshots or deleted files that a program still has open.
+`--quick` skips it.
 
 **macOS — Full Disk Access.** Without it, areas like Mail, Messages and Safari are
 invisible and the total comes out low. Enable it in
