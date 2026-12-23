@@ -269,13 +269,17 @@ The contract is short:
   your own temporary folder is **REVIEW**, and *manual* when it is in use, changed in the last
   day or holds a git repository. Browser copies there (`code_sign_clone`) are clones that take
   no space, so they are only explained.
+- **An Xcode archive leaves its dSYMs behind.** Crash reports need them. The menu copies the
+  dSYMs and `Info.plist` to a folder next to the archive, compares the UUIDs with those of the
+  app, and only then deletes it. The newest archive of each app always stays whole, and
+  `keep 3` keeps the 3 newest.
 - **Folder names stay literal in the project picker.** It passes paths as
   arguments. For cleanup commands interpreted by a shell, the menu checks
   registered paths for double quotes, `$`, backticks and backslashes.
 - **Outside a terminal, it only prints.** In a pipe, in CI or with `--no-menu` there is no menu.
 - **No network.** It downloads nothing, sends no telemetry, never asks for your email.
 - **No daemon.** It runs, shows, exits.
-- **2,500 lines of readable bash.** If you don't trust it, [read it](hogspot.sh).
+- **About 4,300 lines of readable bash.** If you don't trust it, [read it](hogspot.sh).
 
 ---
 
