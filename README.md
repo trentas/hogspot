@@ -279,6 +279,11 @@ The contract is short:
 
 The script runs with no privileges at all — but then it sees less, and it tells you when that happens.
 
+**macOS — the whole disk.** The full report measures every folder of the Data volume and
+compares the total with what macOS says is in use. What is left over goes to "Not counted":
+folders that can't be read, snapshots or deleted files that a program still has open.
+`--quick` skips it.
+
 **macOS — Full Disk Access.** Without it, areas like Mail, Messages and Safari are
 invisible and the total comes out low. Enable it in
 *System Settings → Privacy & Security → Full Disk Access* → your terminal.
