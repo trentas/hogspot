@@ -174,7 +174,7 @@ Each section only shows up if it exists on your machine — no Docker installed,
 |---|---|---|
 | **Disk overview** | APFS container + every volume (not just `/`) | `/`, `$HOME` and `/boot` separately; warns when `/boot` goes over 80%; swapfile and the ext4 reserve (with a `tune2fs` tip when the disk is tight) |
 | **Root map** | — | `/` by folder (opening up `/home`, `/var`, `/var/lib` and `/opt`), reconciled with `df`: without root it shows what couldn't be measured (and what Docker reports); with root, it points to deleted files still held open (`lsof +L1`) or, on Btrfs, to snapshots. Btrfs subvolumes (`/home`, `/var/log`...) count as part of the root |
-| **Local snapshots** | Time Machine (`tmutil`) | ZFS / Timeshift / Btrfs. As root, it measures how much only each snapper snapshot of the root holds and offers the big ones — never the latest or one in use |
+| **Local snapshots** | Time Machine (`tmutil`) | ZFS / Timeshift / Btrfs. As root, it measures how much only each snapper snapshot of the root holds and offers the big ones — never the latest or one in use. What several of them share isn't in those sizes: it shows the command that trades them all for a new one |
 | **Home** | Top N folders, Downloads, Trash | same (honors `xdg-user-dir`) |
 | **User caches** | `~/Library/Caches` | `~/.cache` (`$XDG_CACHE_HOME`) |
 | **App data** | `~/Library/Application Support` | `~/.local/share` |
@@ -227,7 +227,7 @@ The contract is short:
 - **The scan changes nothing.** It only calls `du`, `find`, `df` and the tools'
   official dry-runs (`brew cleanup -n`, `apt-get -s autoremove`, `paccache -d`,
   `docker system df`, `simctl list`, `git --no-optional-locks status`), plus
-  `snapper list` and `btrfs filesystem du` for the snapshots, and
+  `snapper list`, `snapper list-configs` and `btrfs filesystem du` for the snapshots, and
   `--version`, `mise ls` and `pnpm store path` to find out which tools run here.
 - **Nothing runs without your confirmation.** The menu shows the exact command before
   asking; the default answer is *no*. A **REVIEW** item only runs if you type `yes`.
@@ -239,7 +239,9 @@ The contract is short:
   and takes it off the estimate. Btrfs compression can't be measured this way.
 - **It checks what you really got back.** After cleaning, it waits for the disk to update
   and compares. If the gain is below 80% of the estimate, it says so and points to the likely
-  cause, such as Btrfs snapshots that still hold the deleted files.
+  cause. On Btrfs, it only blames snapper's snapshots when they keep the folders you cleaned
+  (one of `/` has nothing of a `/home` in its own subvolume), and shows how to get the space
+  back: make a new snapshot, then delete the old ones. It never runs that for you.
 - **A tool that doesn't run isn't offered.** If `npm`, `pip` or `go` is missing, or is a
   version manager shim with no version behind it, the item shows up as *manual* with the reason.
 - **Project dependencies and builds require a selection.** The bulk SAFE action
