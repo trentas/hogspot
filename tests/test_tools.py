@@ -131,9 +131,15 @@ class ToolsTest(unittest.TestCase):
             data = b""
             deadline = time.monotonic() + 30
             while prompt.encode() not in data:
-                if not select.select([master], [], [], max(0, deadline - time.monotonic()))[0]:
-                    self.fail(f"Waiting for {prompt!r}: {data!r}")
-                data += os.read(master, 65536)
+                chunk = b""
+                if select.select([master], [], [], max(0, deadline - time.monotonic()))[0]:
+                    try:
+                        chunk = os.read(master, 65536)
+                    except OSError:  # how Linux says that the other side closed
+                        pass
+                if not chunk:
+                    self.fail(f"Waiting for {prompt!r}: {data.decode(errors='replace')}")
+                data += chunk
             return data.decode().replace("\r", "")
         return ask(None), ask
 

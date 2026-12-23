@@ -244,6 +244,10 @@ The contract is short:
   version manager shim with no version behind it, the item shows up as *manual* with the reason.
 - **Project dependencies and builds require a selection.** The bulk SAFE action
   skips both pickers. Restore dependencies with the project's package manager.
+- **It checks project folders twice.** When it lists them and again right before deleting,
+  it leaves out the ones a running program has open (`lsof`), the ones with files tracked
+  by git and the ones that changed since the scan, and says why. Without `lsof`, it warns
+  that it couldn't check.
 - **Folder names stay literal in the project picker.** It passes paths as
   arguments. For cleanup commands interpreted by a shell, the menu checks
   registered paths for double quotes, `$`, backticks and backslashes.
