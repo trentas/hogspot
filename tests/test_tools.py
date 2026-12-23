@@ -1,4 +1,5 @@
 """Cleanup commands whose tool is missing, broken or versioned, or that free less than expected. Run with python3 tests/test_tools.py."""
+import json
 import os
 import plistlib
 from pathlib import Path
@@ -99,8 +100,10 @@ class ToolsTest(unittest.TestCase):
         self.data = self.root / "data"
         self.script = self.root / "hogspot.sh"
         text = Path(SCRIPT).read_text()
-        self.assertEqual(1, text.count("DATA_ROOT=/System/Volumes/Data\n"))
-        self.script.write_text(text.replace("DATA_ROOT=/System/Volumes/Data\n", f"DATA_ROOT='{self.data}'\n"))
+        for line, path in (("DATA_ROOT=/System/Volumes/Data\n", self.data), ("SYSTEM_TMP=/private/tmp\n", self.root / "tmp")):
+            self.assertEqual(1, text.count(line))
+            text = text.replace(line, f"{line.split('=')[0]}='{path}'\n")
+        self.script.write_text(text)
         self.script.chmod(0o755)
         # Only these tools exist, so the result doesn't depend on the machine
         self.bins = self.root / "bin"
@@ -726,6 +729,82 @@ echo; echo "==> finished dry run: 5 candidates (disk space saved: 1.25 GiB)"
         self.assertNotIn("unaccounted for", report)
         self.assertNotRegex(report, r"-\d+\.\d [KMG]?B")
         self.assertNotIn("The whole disk", scan(1000, "--quick"))
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS")
+    def test_macos_temporary_folders(self):
+        for name in ("du", "git", "rm"):
+            (self.bins / name).unlink(missing_ok=True)
+            (self.bins / name).symlink_to(shutil.which(name))
+        opened = self.root / "open"
+        opened.write_text("/somewhere\n")
+        self.tool("lsof", f'#!/bin/bash\n[[ -f "{opened}" ]] && sed "s/^/n/" "{opened}"\n')
+        tmp, own = self.root / "tmp", self.root / "folders/T"
+        self.tool("getconf", f'#!/bin/bash\n[[ "$1" == DARWIN_USER_TEMP_DIR ]] && echo "{own}/"\n')
+        size = 60 << 20
+        clones = self.root / "folders/X/com.browser.code_sign_clone"
+        for path in (tmp / "old", tmp / "busy", tmp / "repo/.git", tmp / "late", tmp / 'odd"$(name)', own / "mine", clones):
+            path.mkdir(parents=True)
+        for path in (tmp / "old", tmp / "busy", tmp / "repo", tmp / "late", tmp / 'odd"$(name)', own / "mine", tmp / "today"):
+            path.mkdir(exist_ok=True)
+            with open(path / "file", "wb") as file:
+                file.write(os.urandom(size))
+        (self.root / "Browser.app").write_bytes(os.urandom(size))
+        subprocess.run(["cp", "-c", self.root / "Browser.app", clones / "clone"], check=True)
+        (tmp / "link").symlink_to(tmp / "old")
+        old = time.time() - 3 * 86400
+        for file in [*tmp.rglob("*"), *own.rglob("*")]:
+            if "today" not in file.parts:
+                os.utime(file, (old, old), follow_symlinks=False)
+        opened.write_text(f"{tmp}/busy/file\n")
+
+        def scan():
+            report = subprocess.run([self.script, "--no-color", "--no-menu", "--full"], env=self.env, cwd=self.root,
+                                    text=True, capture_output=True, check=True, timeout=60)
+            self.assertEqual("", report.stderr)
+            return report.stdout
+
+        report = scan()
+        for name, command in {
+            "old": f'rm -rf "{tmp}/old"', "mine": f'rm -rf "{own}/mine"',
+            "busy": "# In use by a running program", "repo": "# It holds a git repository",
+            "today": "# It changed in the last day", 'odd"$(name)': "# Its name has special characters",
+        }.items():
+            self.assertRegex(report, rf"60\.0 MB  Temporary: {re.escape(name)}\n +\u21b3 {re.escape(command)}")
+        self.assertRegex(report, r"0\.0 B  .*code_sign_clone  \(60\.0 MB more are clones, which take no space\)\n +The browser clones itself")
+        self.assertNotIn("Temporary: com.browser", report)
+        self.assertNotIn("Temporary: link", report)
+        summary, ask = self.menu("--full")
+        # What started to be used after the scan stays
+        ask(" ".join(self.number(summary, f"Temporary: {name}") for name in ("old", "late")), "to confirm: ")
+        opened.write_text(f"{tmp}/late/file\n")
+        self.assertIn("late was kept. In use by a running program", ask("yes"))
+        self.assertFalse((tmp / "old").exists())
+        self.assertTrue((tmp / "late/file").exists())
+        # Nobody knows what is in use
+        opened.unlink()
+        self.assertRegex(scan(), r"Temporary: mine\n +\u21b3 # Couldn't check whether it is in use")
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS")
+    def test_simulator_runtimes_count_the_image_once(self):
+        (self.home / "Library/Developer").mkdir(parents=True)
+        (self.bins / "plutil").symlink_to("/usr/bin/plutil")
+        ids = [f"{n}F91B599-AB82-4DDD-9EC9-F0F7A7070578" for n in range(3)]
+        (self.home / "runtimes").write_text(json.dumps({
+            ids[0]: {"path": "/images/ios.dmg", "sizeBytes": 8 << 30, "runtimeIdentifier": "com.apple.CoreSimulator.SimRuntime.iOS-26-5"},
+            ids[1]: {"path": "/images/watch", "sizeBytes": 3 << 30, "runtimeIdentifier": "com.apple.CoreSimulator.SimRuntime.watchOS-27-2"},
+            ids[2]: {"path": "/images/watch", "sizeBytes": 3 << 30, "runtimeIdentifier": "com.apple.CoreSimulator.SimRuntime.watchOS-27-2"},
+        }, indent=2, separators=(",", " : ")))
+        self.tool("xcrun", """#!/bin/bash
+case "$*" in
+  "simctl help") ;;
+  "simctl runtime list -j") cat "$HOME/runtimes" ;;
+  "simctl runtime list") echo "iOS 26.5 (23F77) - X (Ready)" ;;
+esac
+""")
+        report = self.scan("--full")
+        self.assertRegex(report, r"8\.0 GB  iOS-26-5\n +3\.0 GB  watchOS-27-2\n")
+        self.assertRegex(report, r"11\.0 GB  Simulator runtimes\n")
+        self.assertNotIn("CoreSimulator/Volumes", report)
 
 
 if __name__ == "__main__":

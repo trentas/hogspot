@@ -2141,7 +2141,69 @@ note "  (Profiles, extensions, IndexedDB and Local Storage are site data — lef
 
 }
 
+# --- Temporary files (macOS) --------------------------------------------------
+
+SYSTEM_TMP=/private/tmp
+
+# Why something in a temporary folder can't simply go (nothing when it can).
+# Call load_open_files first.
+temp_problem() {
+  [[ $OPEN_KNOWN -eq 1 ]] || { echo "Couldn't check whether it is in use (lsof is missing or failed)"; return; }
+  if folder_in_use "$1"; then echo "In use by a running program"
+  elif [[ $(newest_change "$1") -gt $(($(date +%s) - 86400)) ]]; then echo "It changed in the last day"
+  elif [[ -n "$(find "$1" -name node_modules -prune -o -name .git -print 2>/dev/null | sed -n 1p)" ]]; then echo "It holds a git repository"
+  fi
+}
+
+# section_if body: what the user left in the temporary folders. macOS cleans
+# them, but only at a restart or after days without use.
+section_temp_macos() {
+  local dir path kb own clones note problem cmd candidates=()
+  dir=$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null) && dir=$(CDPATH='' cd -P -- "$dir" 2>/dev/null && printf '%s' "$PWD") || dir=""
+  # X, next to the user's folder, has the copies apps make of themselves
+  for path in "$SYSTEM_TMP"/* "$SYSTEM_TMP"/.[!.]* ${dir:+"$dir"/* "$dir"/.[!.]* "${dir%/*}/X"/*}; do
+    # Sessions of Claude Code have an item of their own
+    [[ -e "$path" && ! -L "$path" && -O "$path" && "$path" != *[[:cntrl:]]* ]] || continue
+    grep -qxF -- "$path" <<< "$CLAUDE_ROOTS" || candidates+=("$path")
+  done
+  [[ ${#candidates[@]} -gt 0 ]] || return 0
+  load_open_files
+  while IFS=$'\t' read -r kb path; do
+    clones=$(find_clones "$path")
+    own=$((kb > clones ? kb - clones : 0))
+    note=""
+    [[ $clones -lt $MIN_LIST_KB ]] || note="$(human_bytes $((clones * 1024))) more are clones, which take no space"
+    printf '  %8s  %s%s\n' "$(human_bytes $((own * 1024)))" "$path" "${note:+  $C_DIM($note)$C_RESET}"
+    if [[ "${path##*/}" == *.code_sign_clone ]]; then
+      note "            The browser clones itself here at each start. It isn't worth deleting."
+      continue
+    fi
+    [[ $own -ge $MIN_LIST_KB ]] || continue
+    problem=$(temp_problem "$path")
+    shell_safe "$path" || problem="Its name has special characters"
+    cmd="rm -rf \"$path\"  # make sure you don't need it: it isn't a cache"
+    [[ -z "$problem" ]] || cmd="# $problem. When you don't need it anymore, delete $path"
+    register_opp $((own * 1024)) "REVIEW" "$path" "Temporary: ${path##*/}" "$cmd"
+  done < <(du -xsk "${candidates[@]}" 2>/dev/null | sort -rn | awk -F'\t' -v min="$MIN_LIST_KB" '$1 >= min')
+}
+
 # --- Xcode / iOS (macOS) ------------------------------------------------------
+
+# Simulator runtimes that are disk images, as "bytes<TAB>name". du on the folder
+# where they are mounted counts what is inside, twice the size of the image.
+# An image shared by two runtimes counts once.
+simulator_images() {
+  local list id
+  command -v plutil >/dev/null 2>&1 || return 0
+  list=$(xcrun simctl runtime list -j 2>/dev/null) || return 0
+  while IFS= read -r id; do
+    [[ -n "$id" ]] || continue
+    printf '%s\t%s\t%s\n' "$(plutil -extract "$id.path" raw - <<< "$list" 2>/dev/null)" \
+      "$(plutil -extract "$id.sizeBytes" raw - <<< "$list" 2>/dev/null)" \
+      "$(plutil -extract "$id.runtimeIdentifier" raw - <<< "$list" 2>/dev/null)"
+  done <<< "$(grep -oE '^  "[0-9A-Fa-f-]{36}" *:' <<< "$list" | grep -oE '[0-9A-Fa-f-]{36}')" \
+    | awk -F'\t' -v OFS='\t' '$2 ~ /^[0-9]+$/ && !seen[$1]++ { sub(/.*\.SimRuntime\./, "", $3); print $2, $3 }'
+}
 
 # section_if body: without ~/Library/Developer, prints nothing
 section_dev_xcode() {
@@ -2231,6 +2293,11 @@ if [[ -d "$HOME/Library/Developer" ]]; then
     "/Library/Developer/CoreSimulator/Volumes"
   )
   has_any_runtime_dir=0
+  runtime_images=$(simulator_images)
+  if [[ -n "$runtime_images" ]]; then
+    has_any_runtime_dir=1
+    runtime_locations=("/Library/Developer/CoreSimulator/Profiles/Runtimes")
+  fi
   for loc in "${runtime_locations[@]}"; do
     [[ -d "$loc" ]] && has_any_runtime_dir=1
   done
@@ -2239,13 +2306,19 @@ if [[ -d "$HOME/Library/Developer" ]]; then
     out ""
     out "  ${C_BOLD}Simulator runtimes${C_RESET} ${C_DIM}(in /Library, outside the home):${C_RESET}"
 
-    total_runtime_bytes=0
+    if [[ -n "$runtime_images" ]]; then
+      total_runtime_bytes=0
+      while IFS=$'\t' read -r bs name; do
+        total_runtime_bytes=$((total_runtime_bytes + bs))
+        out "    $(printf '%8s' "$(human_bytes "$bs")")  $name"
+      done <<< "$runtime_images"
+      register_opp "$total_runtime_bytes" "MODERATE" "" "Simulator runtimes" "# Xcode → Settings → Platforms; or 'xcrun simctl runtime delete <id>'"
+    fi
     for loc in "${runtime_locations[@]}"; do
       if [[ -d "$loc" ]]; then
         # Measures in KB with a spinner (a single call), then derives the human-readable size
         bs=$(run_spun "measuring $loc..." du -sk "$loc" 2>/dev/null | awk '{print $1*1024}')
         sz=$(human_bytes "${bs:-0}")
-        total_runtime_bytes=$((total_runtime_bytes + ${bs:-0}))
         out "    $(printf '%8s' "$sz")  $loc"
         register_opp "${bs:-0}" "MODERATE" "$loc" "Simulator runtimes in $loc" "# Xcode → Settings → Platforms; or 'xcrun simctl runtime delete <id>'"
       fi
@@ -2701,6 +2774,11 @@ fi
 # --- Xcode / iOS (macOS) ---
 if [[ $OS == macos ]]; then
   section_if "~/Library/Developer (Xcode, simulators)" section_dev_xcode
+  if [[ $QUICK -eq 0 ]]; then
+    section_if "Temporary files" section_temp_macos
+  else
+    register_blind "--quick leaves out the temporary folders"
+  fi
   section_if "iPhone/iPad backups (MobileSync)" section_mobilesync
 fi
 
@@ -3432,6 +3510,15 @@ run_items() {
     code=$(cmd_code "${IT_CMD[$i]}")
     out ""
     wt=""
+    if [[ "${IT_DESC[i]}" == "Temporary: "* ]]; then
+      # A program may have started to use it since the scan
+      load_open_files
+      problem=$(temp_problem "${IT_PATH[i]}")
+      if [[ -n "$problem" ]]; then
+        printf '  %s⚠ %s was kept. %s.%s\n' "$C_YELLOW" "${IT_PATH[i]}" "$problem" "$C_RESET"
+        continue
+      fi
+    fi
     if [[ "$code" == "git -C "*" worktree remove "* ]]; then
       # Things may have changed since the scan
       wt="${IT_PATH[i]}"
