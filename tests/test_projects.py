@@ -320,6 +320,57 @@ class ProjectsTest(unittest.TestCase):
         self.assertIn("Remaining: Game and native builds: 5 item(s)", ask("yes"))
         self.assertEqual({"tracked", "cloned", "worktree", ".gdignore", "tiny.log"}, {p.name for p in builds.iterdir()})
 
+    def test_small_files_outside_git_are_kept(self):
+        self.fake_lsof("echo n/somewhere\n")
+        # The project is below the root of the repository
+        game = self.src / "game"
+        builds = game / "build"
+        self.build(builds / "one")
+        self.build(builds / "two")
+        texts = {"probe's file.gd": "probe", "caf\u00e9/save 1.json": "{}", "line\nbreak": "x", "changed.gd": "code!"}
+        for name, text in {**texts, "same.gd": "code", "empty": "", "X.app/info": "built"}.items():
+            (builds / "one" / name).parent.mkdir(exist_ok=True)
+            (builds / "one" / name).write_text(text)
+        (game / "main.gd").write_text("code")
+        (game / "project.godot").touch()
+        (self.src / ".gitignore").write_text("build/\n")
+        self.git(self.src, "init", "-q")
+        self.git(self.src, "add", ".")
+
+        summary, ask = self.menu("--projects", self.src)
+        item = self.number(summary, "Game and native builds: 2 item(s)")
+
+        def choose(name, prompt):
+            return ask(self.number(ask(item, "Enter to go back): "), name), prompt)
+        self.assertNotIn("not in git", choose("build/two", "to confirm: "))
+        ask("")
+        # A copy that can't be made leaves everything as it was
+        (builds / "kept").mkdir(0o555)
+        self.assertIn("They hold 4 small file(s) that are not in git", choose("build/one", "[Y/n] "))
+        ask("", "to confirm: ")
+        if os.geteuid() != 0:
+            result = ask("yes")
+            self.assertIn("Could not copy", result)
+            self.assertIn("Nothing was removed", result)
+            self.assertTrue((builds / "one/game.pck").exists())
+            choose("build/one", "[Y/n] ")
+            ask("", "to confirm: ")
+        (builds / "kept").chmod(0o755)
+        (builds / "kept/one").mkdir()
+        self.assertIn("already exists", ask("yes"))
+        self.assertTrue((builds / "one/game.pck").exists())
+        (builds / "kept/one").rmdir()
+        choose("build/one", "[Y/n] ")
+        ask("", "to confirm: ")
+        result = ask("yes")
+        self.assertIn("Kept 4 small file(s)", result)
+        self.assertIn("git ignores that folder", result)
+        self.assertFalse((builds / "one").exists())
+        kept = builds / "kept/one"
+        self.assertEqual(texts, {str(p.relative_to(kept)): p.read_text() for p in kept.rglob("*") if p.is_file()})
+        # The kept files are not a build
+        self.assertNotIn("kept", ask(item, "Enter to go back): "))
+
     @unittest.skipUnless(shutil.which("lsof"), "needs lsof")
     def test_real_lsof(self):
         path = self.src / "caf\u00e9" / "node_modules"
