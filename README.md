@@ -265,6 +265,10 @@ The contract is short:
   images without a container are separate items, each with its own risk. Images built on this
   machine make theirs **REVIEW**. Each volume is an item of its own, and no other command
   touches volumes you named.
+- **Temporary folders on macOS are not a free-for-all.** What you left in `/private/tmp` and in
+  your own temporary folder is **REVIEW**, and *manual* when it is in use, changed in the last
+  day or holds a git repository. Browser copies there (`code_sign_clone`) are clones that take
+  no space, so they are only explained.
 - **Folder names stay literal in the project picker.** It passes paths as
   arguments. For cleanup commands interpreted by a shell, the menu checks
   registered paths for double quotes, `$`, backticks and backslashes.
