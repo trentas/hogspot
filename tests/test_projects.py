@@ -6,6 +6,7 @@ import re
 import select
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -65,6 +66,19 @@ class ProjectsTest(unittest.TestCase):
         self.assertIn("check the package manager", inventory())
         for args in [("--projects",), ("--projects", "absent"), ("--projects", self.src, "--quick")]:
             self.assertNotEqual(0, self.scan(*args, check=False).returncode)
+
+    def test_accented_paths(self):
+        for name in ("plain", "caf\u00e9", "\u00e1gua \u65e5\u672c"):
+            (self.src / name / "node_modules").mkdir(parents=True)
+            (self.src / name / ".next").mkdir()
+        for locale in ({"LC_ALL": "C"}, {"LC_ALL": "", "LANG": ""}, {"LC_ALL": "en_US.UTF-8" if sys.platform == "darwin" else "C.UTF-8"}):
+            with self.subTest(locale):
+                self.env.update(locale)
+                result = self.scan("--projects", self.src, "--full", "--no-menu")
+                self.assertIn("node_modules: 3 project folder(s)", result.stdout)
+                self.assertIn("Build artifacts: 3 project folder(s)", result.stdout)
+                self.assertIn(f"{self.src}/caf\u00e9/node_modules", result.stdout)
+                self.assertEqual("", result.stderr)
 
     def test_build_candidates_and_scope(self):
         names = [".next", ".nuxt", ".svelte-kit", ".turbo", ".parcel-cache"]

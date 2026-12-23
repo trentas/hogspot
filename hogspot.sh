@@ -86,6 +86,18 @@ case "$(uname -s)" in
     exit 1 ;;
 esac
 
+# Outside a UTF-8 locale, du on macOS changes the bytes of an accented name:
+# the path it prints doesn't exist and awk stops at it. Only the character set
+# changes here; messages and numbers keep the locale of the user.
+if [[ $OS == macos ]]; then
+  case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
+    *UTF-8|*utf8|*utf-8|*UTF8) ;;
+    *)
+      if [[ -n "${LC_ALL:-}" ]]; then export LANG="$LC_ALL"; unset LC_ALL; fi
+      export LC_CTYPE=en_US.UTF-8 ;;
+  esac
+fi
+
 DU_FILES0=0
 if [[ $QUICK -eq 0 && "$(du --version 2>/dev/null)" == *"GNU coreutils"* ]]; then DU_FILES0=1; fi
 
@@ -601,7 +613,9 @@ du_project_list() {
   if [[ $DU_FILES0 -eq 1 ]]; then
     tr '\n' '\0' | LC_ALL=C du "$1" --files0-from=- 2>/dev/null
   else
-    tr '\n' '\0' | LC_ALL=C xargs -0 du "$1" 2>/dev/null
+    # Not LC_ALL=C on macOS (see the locale above), where "total" isn't translated
+    if [[ $OS == macos ]]; then tr '\n' '\0' | xargs -0 du "$1" 2>/dev/null
+    else tr '\n' '\0' | LC_ALL=C xargs -0 du "$1" 2>/dev/null; fi
   fi
 }
 
