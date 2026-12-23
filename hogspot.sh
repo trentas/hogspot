@@ -437,13 +437,82 @@ parse_size_to_bytes() {
 }
 
 # Sums a column of '<docker|podman> system df' in bytes (Size, Reclaimable)
+# container_df_bytes <tool> <column> [regular expression of the types to count]
 container_df_bytes() {
-  "$1" system df --format "{{.$2}}" 2>/dev/null \
-    | while IFS= read -r line; do
-        # each line: "1.8GB (72%)" or "0B"
-        parse_size_to_bytes "${line%% *}" si
+  local type size
+  "$1" system df --format "{{.Type}}|{{.$2}}" 2>/dev/null \
+    | while IFS='|' read -r type size; do
+        # each size: "1.8GB (72%)" or "0B"
+        [[ "$type" =~ ^(${3:-.*})$ ]] && parse_size_to_bytes "${size%% *}" si
       done \
     | awk '{s+=$1} END {print s+0}'
+}
+
+# What Docker can give back, one item per line: bytes, risk, description and
+# command, separated by tabs. Each kind has its own risk and its own command,
+# and no command touches a volume the user didn't choose.
+docker_items() {
+  local kind id a b c d bytes local_ids unused="" n_unused=0 n_local=0 untagged=0 n_untagged=0
+  local tests="" n_tests=0 tests_bytes=0 stopped volumes="" dates risk desc sep=$'\037' data
+  data=$(docker system df -v --format "{{range .Images}}I${sep}{{.ID}}${sep}{{.Repository}}${sep}{{.Containers}}${sep}{{.UniqueSize}}${sep}{{println}}{{end}}{{range .Containers}}C${sep}{{.ID}}${sep}{{.State}}${sep}{{.Size}}${sep}{{.Labels}}${sep}{{println}}{{end}}{{range .Volumes}}V${sep}{{.Name}}${sep}{{.Links}}${sep}{{.Size}}${sep}{{.Labels}}${sep}{{println}}{{end}}" 2>/dev/null) || return 1
+
+  while IFS="$sep" read -r kind id a b c d; do
+    [[ "$id" =~ ^[A-Za-z0-9][A-Za-z0-9_.:-]*$ ]] || continue
+    case "$kind" in
+      I)
+        [[ "$b" == 0 ]] || continue
+        if [[ "$a" == "<none>" ]]; then
+          # The size of an image counts layers that others also use
+          untagged=$((untagged + $(parse_size_to_bytes "$c" si))); n_untagged=$((n_untagged + 1))
+        else
+          unused+=" $id"; n_unused=$((n_unused + 1))
+        fi ;;
+      C)
+        [[ ",$c," == *,org.testcontainers=true,* && "$a" =~ ^(exited|created|dead)$ ]] || continue
+        tests+=" ${id:0:12}"; n_tests=$((n_tests + 1))
+        tests_bytes=$((tests_bytes + $(parse_size_to_bytes "$b" si))) ;;
+      V)
+        [[ "$a" == 0 ]] || continue
+        desc=""
+        [[ ",$c," =~ ,com\.docker\.compose\.project=([^,]*), ]] && desc="project ${BASH_REMATCH[1]}, "
+        volumes+="$(parse_size_to_bytes "$b" si)"$'\t'"$id"$'\t'"$desc"$'\n' ;;
+    esac
+  done <<< "$data"
+
+  bytes=$(container_df_bytes docker Reclaimable "Build Cache")
+  printf '%s\tSAFE\tDocker: build cache\tdocker builder prune -af\n' "$bytes"
+  printf '%s\tSAFE\tDocker: %d untagged image(s)\tdocker image prune -f\n' "$untagged" "$n_untagged"
+  [[ $n_tests -eq 0 ]] ||
+    printf '%s\tMODERATE\tDocker: %d stopped test container(s)\tdocker rm -v%s  # left by Testcontainers; their anonymous volumes go too\n' \
+      "$tests_bytes" "$n_tests" "$tests"
+
+  if [[ $n_unused -gt 0 ]]; then
+    # Docker 29 says where an image came from. Before it, only a pulled one had
+    # a digest; now all of them do.
+    # shellcheck disable=SC2086  # one word per image, all of them checked above
+    local_ids=$(docker image inspect --format '{{json .Identity}}' $unused 2>/dev/null) &&
+      n_local=$(grep -vc '"Pull"' <<< "$local_ids") ||
+      n_local=$(docker image inspect --format '{{len .RepoDigests}}' $unused 2>/dev/null | grep -c '^0$')
+    risk=MODERATE desc=""
+    [[ $n_local -eq 0 ]] || { risk=REVIEW; desc=", $n_local built here"; }
+    bytes=$(($(container_df_bytes docker Reclaimable "Images") - untagged))
+    printf '%s\t%s\tDocker: %d image(s) without a container%s\tdocker image prune -af  # %s\n' "$((bytes > 0 ? bytes : 0))" "$risk" \
+      "$n_unused" "$desc" "$([[ $n_local -gt 0 ]] && echo "the ones built here can't be downloaded again" || echo "they are downloaded again when needed")"
+  fi
+
+  stopped=$(($(container_df_bytes docker Reclaimable "Containers") - tests_bytes))
+  printf '%s\tREVIEW\tDocker: other stopped containers\t# what they wrote outside a volume is lost with them. See: docker ps -a -s, then docker rm <container>\n' \
+    "$((stopped > 0 ? stopped : 0))"
+
+  [[ -n "$volumes" ]] || return 0
+  # shellcheck disable=SC2046
+  dates=$(docker volume inspect --format '{{.Name}} {{.CreatedAt}}' $(cut -f2 <<< "$volumes") 2>/dev/null)
+  while IFS=$'\t' read -r bytes id desc; do
+    [[ -n "$id" ]] || continue
+    d=$(awk -v name="$id" '$1 == name { print substr($2, 1, 10) }' <<< "$dates")
+    printf '%s\tREVIEW\tDocker volume %s (%screated %s)\tdocker volume rm %s  # it may be the only copy of a database\n' \
+      "$bytes" "$id" "$desc" "${d:-?}" "$id"
+  done <<< "$volumes"
 }
 
 # Prints '<docker|podman> system df'. When it fails, says why and registers it
@@ -2281,16 +2350,21 @@ if [[ $docker_running -eq 1 ]]; then
   out "  ${C_DIM}docker system df:${C_RESET}"
   docker_df_failed=0
   if container_df docker Docker; then
-    # The table's RECLAIMABLE column is what prune would free
-    docker_total_bytes=$(container_df_bytes docker Reclaimable)
-    register_opp "${docker_total_bytes:-0}" "REVIEW" "" "Docker (reclaimable images/containers/volumes)" "docker system prune -a --volumes  # CAREFUL: deletes unattached volumes"
+    out ""
+    if docker_list=$(docker_items); then
+      while IFS=$'\t' read -r bytes risk desc cmd; do
+        [[ ${bytes:-0} -gt 0 ]] || continue
+        printf '  %8s  %s  %s[%s]%s\n' "$(human_bytes "$bytes")" "$desc" "$C_DIM" "$risk" "$C_RESET"
+        printf '            %s↳ %s%s\n' "$C_DIM" "$cmd" "$C_RESET"
+        register_opp "$bytes" "$risk" "" "$desc" "$cmd"
+      done <<< "$docker_list"
+    else
+      register_blind "Docker: what each kind of data would free wasn't measured, because 'docker system df -v' failed"
+    fi
   else
     docker_df_failed=1
   fi
   dead_containers "$docker_df_failed"
-  out ""
-  out "  ${C_GREEN}To clean unused images, networks and build cache:${C_RESET}"
-  out "    ${C_BOLD}docker system prune -a --volumes${C_RESET}   ${C_RED}# careful: deletes unattached volumes${C_RESET}"
 elif [[ $has_orbstack -eq 1 ]]; then
   out "  ${C_YELLOW}⚠ OrbStack is installed but not running.${C_RESET}"
   out "  ${C_DIM}Containers/images/volumes may be taking up a lot of space.${C_RESET}"
@@ -2326,11 +2400,11 @@ if [[ $OS == linux ]]; then
   docker_risk="REVIEW"; [[ $docker_running -eq 1 ]] && docker_risk="-"
   podman_risk="REVIEW"; [[ $has_podman -eq 1 ]] && podman_risk="-"
   sys_report_dir /var/lib/docker "$docker_risk" "Docker (/var/lib/docker: images, volumes, build cache)" \
-    "docker system prune -a --volumes  # CAREFUL: deletes unattached volumes"
+    "docker system prune -a  # with the daemon running; it leaves the volumes"
   sys_report_dir /var/lib/containerd "$docker_risk" "containerd (/var/lib/containerd: Docker 29+ images)" \
     "docker image prune -a  # with the daemon running"
   sys_report_dir /var/lib/containers "$podman_risk" "Podman (/var/lib/containers)" \
-    "podman system prune -a --volumes"
+    "podman system prune -a"
 fi
 
 # Podman runs without a daemon: it can be queried directly
@@ -2338,11 +2412,11 @@ if [[ $has_podman -eq 1 ]]; then
   out ""
   out "  ${C_DIM}podman system df:${C_RESET}"
   if container_df podman Podman; then
-    podman_bytes=$(container_df_bytes podman Reclaimable)
-    register_opp "${podman_bytes:-0}" "REVIEW" "" "Podman (reclaimable images/containers/volumes)" \
-      "podman system prune -a --volumes"
+    podman_bytes=$(container_df_bytes podman Reclaimable "Images|Containers")
+    register_opp "${podman_bytes:-0}" "REVIEW" "" "Podman (reclaimable images/containers)" \
+      "podman system prune -a  # it leaves the volumes; see them with podman volume ls"
   fi
-  out "  ${C_GREEN}To clean up:${C_RESET} ${C_BOLD}podman system prune -a --volumes${C_RESET}"
+  out "  ${C_GREEN}To clean up:${C_RESET} ${C_BOLD}podman system prune -a${C_RESET}"
 fi
 
 }
@@ -3202,7 +3276,7 @@ show_item() {
 
 # Runs the (already confirmed) items by index and shows how much the disk gained
 run_items() {
-  local i code rc main label="disk" expected=0 disks=() wt problem repo="" branch="" commit=""
+  local i code rc main label="disk" expected=0 disks=() wt problem repo="" branch="" commit="" docker=0
   main=$(main_fs_path)
   if [[ $PROJECTS_ONLY -eq 1 ]]; then
     main="$PROJECT_ROOT"; label=$(tilde "$main")
@@ -3233,7 +3307,9 @@ run_items() {
     rc=$?
     if [[ $rc -eq 0 ]]; then
       # Tweaks free space later, and an upper bound promises nothing
-      [[ "${IT_RISK[i]}" == TWEAK ]] || is_upper_bound "${IT_CMD[i]}" || expected=$((expected + IT_BYTES[i] - IT_SHARED[i]))
+      # and on macOS Docker frees space inside its own disk image
+      [[ "$code" == docker\ * ]] && docker=1
+      [[ "${IT_RISK[i]}" == TWEAK || ( "$OS$docker" == macos1 && "$code" == docker\ * ) ]] || is_upper_bound "${IT_CMD[i]}" || expected=$((expected + IT_BYTES[i] - IT_SHARED[i]))
       set_item_bytes "$i" 0
       IT_DONE[i]=1
       printf '  %s✓ %s%s\n' "$C_GREEN" "${IT_DESC[$i]}" "$C_RESET"
@@ -3251,6 +3327,10 @@ run_items() {
   done
   out ""
   report_gain "$expected" "${disks[@]}"
+  if [[ $docker -eq 1 ]]; then
+    [[ $OS != macos ]] || note "  Docker keeps its data in a disk image, which may take a while to shrink and give the space back."
+    refresh_docker_items
+  fi
   refresh_project_items
   return 0
 }
@@ -3528,6 +3608,27 @@ refresh_project_items() {
     set_item_bytes "$i" "${bytes:-0}"
     IT_DESC[i]=$(picker_desc "${IT_CMD[i]}" "${count:-0}")
     IT_DONE[i]=$(( ${count:-0} == 0 ))
+  done
+}
+
+# What Docker can free changes with each cleanup: without a container, its image
+# can go too. The items keep their numbers.
+refresh_docker_items() {
+  local list i cmd line bytes risk desc
+  list=$(docker_items) || return 0
+  for ((i = 0; i < ${#IT_CMD[@]}; i++)); do
+    [[ "${IT_DESC[i]}" == Docker* && "${IT_CMD[i]}" == docker\ * ]] || continue
+    cmd=$(cmd_code "${IT_CMD[i]}")
+    [[ "$cmd" != "docker rm -v "* ]] || cmd="docker rm -v"
+    line=$(awk -F'\t' -v cmd="$cmd" 'index($4 " ", cmd " ") == 1 { print; exit }' <<< "$list")
+    set_item_bytes "$i" 0
+    IFS=$'\t' read -r bytes risk desc cmd <<< "$line"
+    if [[ ${bytes:-0} -gt 0 ]]; then
+      IT_RISK[i]=$risk IT_DESC[i]=$desc IT_CMD[i]=$cmd IT_DONE[i]=0
+      set_item_bytes "$i" "$bytes"
+    else
+      IT_DONE[i]=1
+    fi
   done
 }
 
