@@ -262,6 +262,64 @@ class ProjectsTest(unittest.TestCase):
         ask(self.number(summary, "node_modules: 1 project"), "Enter to go back): ")
         self.assertIn("Couldn't check which folders are in use", ask("1", "[y/N] "))
 
+    def build(self, path, *files, days=0):
+        """A build of 11 MB with these files, last changed some days ago."""
+        path.mkdir(parents=True)
+        (path / "game.pck").write_bytes(bytes(11 << 20))
+        for name in files:
+            (path / name).parent.mkdir(parents=True, exist_ok=True)
+            (path / name).touch()
+        when = time.time() - days * 86400
+        for file in path.rglob("*"):
+            os.utime(file, (when, when))
+
+    def test_native_builds(self):
+        self.fake_lsof("echo n/somewhere\n")
+        game = self.src / "game"
+        builds = game / "builds"
+        self.build(builds / "old", "x.ipa", "x.xcarchive/Info.plist", "x.xcarchive/in.pkg", days=40)
+        self.build(builds / "new 'one'", days=2)
+        self.build(builds / "tracked", days=90)
+        self.build(builds / "cloned", days=90)
+        self.build(builds / "worktree", days=90)
+        (builds / "worktree/node_modules").mkdir()
+        (builds / ".gdignore").touch()
+        (builds / "tiny.log").touch()
+        (game / "project.godot").touch()
+        self.git(game, "init", "-q")
+        self.git(game, "add", "project.godot", "builds/.gdignore", "builds/tracked")
+        self.git(builds / "cloned", "init", "-q")
+        (builds / "worktree/.git").write_text("gitdir: /repo/.git/worktrees/x\n")
+        # Without a project next to it, build is just a name
+        self.build(self.src / "web/build/out")
+        (self.src / "web/build/.next").mkdir()
+        for name, marker in (("ios", "App.xcodeproj/x"), ("android", "build.gradle.kts"), ("flutter", "pubspec.yaml")):
+            self.build(self.src / name / "build/out", days=1)
+            (self.src / name / marker).parent.mkdir(exist_ok=True)
+            (self.src / name / marker).touch()
+
+        summary, ask = self.menu("--projects", self.src)
+        self.assertIn("Game and native builds: 7 item(s)", summary)
+        self.assertRegex(summary, r"SAFE +(-|0\.0 B)")
+        self.assertIn("Build artifacts: 1 project folder(s)", summary)
+        self.assertIn("No pending SAFE", ask("a"))
+        rows = ask(self.number(summary, "Game and native builds"), "Enter to go back): ")
+        for name in ("web/build", "tiny.log", ".gdignore", "builds/worktree"):
+            self.assertNotIn(name, rows)
+        self.assertRegex(rows, r"-  .*builds/tracked\n +Kept: holds files tracked by git")
+        self.assertRegex(rows, r"-  .*builds/cloned\n +Kept: holds a git repository")
+        self.assertRegex(rows, r"\d+\. .*builds/old\n +Holds packages: 1 ipa, 1 xcarchive")
+        self.assertIn(time.strftime("%Y-%m-%d", time.localtime(time.time() - 40 * 86400)), rows)
+        self.assertIn("None is that old", ask("older 60", "Enter to go back): "))
+        question = ask("older 30", "to confirm: ")
+        self.assertEqual(1, question.count("rm -rf --"))
+        self.assertIn("Some of them hold packages or archives", question)
+        self.assertIn("Nothing was removed", ask("y"))
+        rows = ask(self.number(summary, "Game and native builds"), "Enter to go back): ")
+        ask(f"{self.number(rows, 'builds/old')} {self.number(rows, 'new ' + chr(39))}", "to confirm: ")
+        self.assertIn("Remaining: Game and native builds: 5 item(s)", ask("yes"))
+        self.assertEqual({"tracked", "cloned", "worktree", ".gdignore", "tiny.log"}, {p.name for p in builds.iterdir()})
+
     @unittest.skipUnless(shutil.which("lsof"), "needs lsof")
     def test_real_lsof(self):
         path = self.src / "caf\u00e9" / "node_modules"

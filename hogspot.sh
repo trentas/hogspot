@@ -218,12 +218,44 @@ BLIND_FILE=$(mktemp)   # what was left out of the count (no root, daemon stopped
 FULL_OUT=$(mktemp)     # full report, section by section
 NODE_MODULES_FILE=$(mktemp)  # scan sizes and paths, largest first
 BUILDS_FILE=$(mktemp)
+NATIVE_FILE=$(mktemp)
 OPEN_FILE=$(mktemp)    # files that running programs have open
 NODE_MODULES_ACTION='# Choose project folders in the interactive menu. For manual cleanup, run rm -rf -- node_modules inside the chosen project.'
 BUILDS_ACTION='# Choose build folders in the interactive menu. The next build regenerates them.'
+NATIVE_ACTION='# Choose old builds in the interactive menu. They may hold signed packages that a new build does not reproduce.'
+
+# The groups of folders the menu lets you choose from, in the order in which
+# they are charged for the hard links they share.
+PICKERS=("$BUILDS_ACTION" "$NATIVE_ACTION" "$NODE_MODULES_ACTION")
 
 is_project_action() {
-  [[ "$1" == "$NODE_MODULES_ACTION" || "$1" == "$BUILDS_ACTION" ]]
+  [[ "$1" == "# Choose "*" in the interactive menu."* ]]
+}
+
+# File with the "KB<TAB>path" lines of a picker, largest first
+picker_file() {
+  case "$1" in
+    "$NODE_MODULES_ACTION") echo "$NODE_MODULES_FILE" ;;
+    "$BUILDS_ACTION") echo "$BUILDS_FILE" ;;
+    "$NATIVE_ACTION") echo "$NATIVE_FILE" ;;
+  esac
+}
+
+picker_risk() {
+  case "$1" in
+    "$NODE_MODULES_ACTION") echo MODERATE ;;
+    "$BUILDS_ACTION") echo SAFE ;;
+    *) echo REVIEW ;;
+  esac
+}
+
+# picker_desc <action> <count>
+picker_desc() {
+  case "$1" in
+    "$NODE_MODULES_ACTION") echo "node_modules: $2 project folder(s)" ;;
+    "$BUILDS_ACTION") echo "Build artifacts: $2 project folder(s)" ;;
+    "$NATIVE_ACTION") echo "Game and native builds: $2 item(s) in build folders" ;;
+  esac
 }
 
 # Risk levels:
@@ -443,7 +475,7 @@ dead_containers() {
 # become exit so they don't override the cleanup in --report mode)
 cleanup() {
   [[ -t 2 ]] && printf '\r\033[K' >&2
-  rm -f "$OPPS_FILE" "$BLIND_FILE" "$FULL_OUT" "$NODE_MODULES_FILE" "$BUILDS_FILE" "$OPEN_FILE"
+  rm -f "$OPPS_FILE" "$BLIND_FILE" "$FULL_OUT" "$NODE_MODULES_FILE" "$BUILDS_FILE" "$NATIVE_FILE" "$OPEN_FILE"
   return 0
 }
 trap cleanup EXIT
@@ -636,15 +668,70 @@ rank_project_dirs() {
 }
 
 # Charge shared hard links once, starting with the SAFE build group. Each
-# row gives the kind, folder count and bytes it adds to the summary.
+# row gives the number of the picker, the folder count and the bytes it adds
+# to the summary.
 project_group_sizes() {
-  [[ -s "$BUILDS_FILE" || -s "$NODE_MODULES_FILE" ]] || return 0
-  cut -f2- "$BUILDS_FILE" "$NODE_MODULES_FILE" | du_project_list -sk \
-    | awk -F'\t' '
-      { kind = ($2 ~ /\/node_modules$/) ? "node_modules" : "Build artifacts"
-        count[kind]++; kb[kind]+=$1 }
-      function emit(k) { if (count[k]) printf "%s\t%d\t%.0f\n", k, count[k], kb[k]*1024 }
-      END { emit("node_modules"); emit("Build artifacts") }'
+  local n
+  for ((n = 0; n < ${#PICKERS[@]}; n++)); do
+    cut -f2- "$(picker_file "${PICKERS[n]}")" | awk -v n="$n" '{ print n "\t" $0 }'
+  done | {
+    local rows
+    rows=$(cat)
+    [[ -n "$rows" ]] || return 0
+    # The rows go first, so that each path du prints finds its group
+    { printf '%s\n' "$rows"; echo; printf '%s\n' "$rows" | cut -f2- | du_project_list -sk; } | awk -F'\t' '
+      !sizes && $0 == "" { sizes = 1; next }
+      { rest = substr($0, length($1) + 2) }
+      !sizes { group[rest] = $1; next }
+      rest in group { count[group[rest]]++; kb[group[rest]] += $1 }
+      END { for (g = 0; g < 20; g++) if (count[g]) printf "%d\t%d\t%.0f\n", g, count[g], kb[g] * 1024 }'
+  }
+}
+
+# Does this folder hold a project that writes its builds to build/ or builds/?
+# The names alone are too common.
+native_project() {
+  local f
+  for f in project.godot build.gradle build.gradle.kts pubspec.yaml; do
+    [[ -f "$1/$f" ]] && return 0
+  done
+  for f in "$1"/*.xcodeproj "$1"/*.xcworkspace; do [[ -d "$f" ]] && return 0; done
+  return 1
+}
+
+# Each build in a build folder is its own choice. What is under 10 MB (logs, a
+# .gdignore that keeps the folder in git) isn't worth one.
+native_builds() {
+  local root build wts="$1"
+  while IFS= read -r root; do
+    [[ -n "$root" ]] || continue
+    for build in "$root"/* "$root"/.[!.]*; do
+      [[ -e "$build" && ! -L "$build" && "$build" != *[[:cntrl:]]* ]] || continue
+      [[ "${build##*/}" != .git && "$build" != "$root/kept" ]] || continue
+      # A worktree in there has its own item
+      [[ -z "$wts" || $'\n'"$wts" != *$'\n'"$build"[/$'\n']* ]] || continue
+      du -sk "$build" 2>/dev/null
+    done
+  done | sort -rn | awk -F'\t' -v min="$MIN_LIST_KB" '$1 >= min'
+}
+
+# "2 ipa, 1 xcarchive": what a build holds that a new one may not reproduce
+release_packages() {
+  find "$1" -name '*.xcarchive' -prune -print -o \
+      -type f \( -name '*.ipa' -o -name '*.pkg' -o -name '*.aab' -o -name '*.apk' \) -print 2>/dev/null \
+    | sed 's/.*\.//' | sort | uniq -c | awk '{ printf "%s%d %s", (NR > 1 ? ", " : ""), $1, $2 }'
+}
+
+# When something in there last changed, in seconds since 1970. The date of the
+# folder itself only says when an entry of its first level came or went.
+newest_change() {
+  if [[ $OS == macos ]]; then find "$1" -type f -exec stat -f %m {} + 2>/dev/null; stat -f %m "$1" 2>/dev/null
+  else find "$1" -type f -printf '%T@\n' 2>/dev/null; stat -c %Y "$1" 2>/dev/null; fi \
+    | awk '{ all[NR] = int($1) } END { for (i = 1; i < NR || i == 1; i++) if (all[i] > max) max = all[i]; print max + 0 }'
+}
+
+date_of() {
+  if [[ $OS == macos ]]; then date -r "$1" +%F; else date -d "@$1" +%F; fi
 }
 
 # A single pass over the scan root looking for project junk: node_modules, build
@@ -654,8 +741,8 @@ project_group_sizes() {
 # Worktrees count whole as REVIEW; what is inside them is not counted
 # again in the node_modules/builds totals.
 scan_projects() {
-  local list="" p gitdir wts="" nm_list="" art_list="" kb wt main ct days dirty info now wt_cmd
-  local kind count bytes file risk action home_prune=()
+  local list="" p gitdir wts="" nm_list="" art_list="" native="" kb wt main ct days dirty info now wt_cmd
+  local n count bytes file action home_prune=()
   [[ -n "$PROJECT_PHYSICAL_ROOT" ]] || { register_blind "Projects: cannot open the scan root"; return; }
   if [[ $PROJECTS_ONLY -eq 0 || "$PROJECT_PHYSICAL_ROOT" == "$(cd -P -- "$HOME" && pwd -P)" ]]; then
     home_prune=(-path './.*' -o -path './Library' -o -path './snap' -o -path './go/pkg' -o)
@@ -680,12 +767,15 @@ scan_projects() {
       \( ${home_prune[@]+"${home_prune[@]}"} ${MOUNT_PRUNE[@]+"${MOUNT_PRUNE[@]}"} \( -name .git -type d \) \) -prune -o \
       \( -type d \( -name node_modules -o -name .next -o -name .nuxt -o -name .svelte-kit \
                    -o -name .turbo -o -name .parcel-cache -o -name target \) -prune -print0 \) -o \
+      \( -type d \( -name build -o -name builds \) -print0 \) -o \
       \( -type f -name .git -print0 \) 2>/dev/null)
 
   while IFS= read -r p; do
     [[ -n "$p" ]] || continue
-    under_any "$p" "$wts" && continue
+    # find lists a folder before what is in it
+    under_any "$p" "$wts" || under_any "$p" "$native" && continue
     case "${p##*/}" in
+      build|builds) native_project "${p%/*}" && native+="$p"$'\n' ;;
       node_modules) nm_list+="$p"$'\n' ;;
       target)  # Rust/Maven builds only; 'target' is too common a name
         [[ -f "$(dirname "$p")/Cargo.toml" || -f "$(dirname "$p")/pom.xml" ]] && art_list+="$p"$'\n' ;;
@@ -695,20 +785,18 @@ scan_projects() {
 
   rank_project_dirs "$NODE_MODULES_FILE" <<< "$nm_list"
   rank_project_dirs "$BUILDS_FILE" <<< "$art_list"
+  native_builds "$wts" <<< "$native" > "$NATIVE_FILE"
   [[ -s "$NODE_MODULES_FILE" ]] || note "  No project node_modules found."
-  while IFS=$'\t' read -r kind count bytes; do
-    if [[ "$kind" == node_modules ]]; then
-      file="$NODE_MODULES_FILE" risk=MODERATE action="$NODE_MODULES_ACTION"
-    else
-      file="$BUILDS_FILE" risk=SAFE action="$BUILDS_ACTION"
-    fi
-    note "$kind (top $TOP_N):"
+  while IFS=$'\t' read -r n count bytes; do
+    action="${PICKERS[n]}"
+    file=$(picker_file "$action")
+    note "$(picker_desc "$action" "$count") (top $TOP_N):"
     while IFS=$'\t' read -r kb p; do
       printf '  %8s  %s\n' "$(human_bytes "$((kb * 1024))")" "$p"
-      if [[ $PROJECTS_ONLY -eq 1 || $FULL -eq 1 || -n "$REPORT_FILE" ]]; then project_context "$p"; fi
+      if [[ $PROJECTS_ONLY -eq 1 || $FULL -eq 1 || -n "$REPORT_FILE" ]]; then picker_context "$p" "$action"; fi
     done < <(head -n "$TOP_N" "$file")
     out "  ${C_BOLD}Total: $count folder(s), $(human_bytes "$bytes")${C_RESET}"
-    register_opp "$bytes" "$risk" "" "$kind: $count project folder(s)" "$action"
+    register_opp "$bytes" "$(picker_risk "$action")" "" "$(picker_desc "$action" "$count")" "$action"
   done < <(project_group_sizes)
 
   if [[ -n "$wts" ]]; then
@@ -2360,16 +2448,22 @@ IT_BYTES=() IT_RISK=() IT_PATH=() IT_DESC=() IT_CMD=() IT_DONE=() IT_SHARED=()
 SUM_SAFE=0 SUM_MODERATE=0 SUM_REVIEW=0
 SMALL_STATS=""   # "risk<TAB>count<TAB>bytes" of the items below MIN_SUMMARY_BYTES
 
+# The rows of every picker
+picker_rows() {
+  local action
+  for action in "${PICKERS[@]}"; do cat "$(picker_file "$action")"; done
+}
+
 # Project folders stay selectable even inside another item such as Downloads.
 # Its remaining bytes belong to that item. Measure its covered folders together
 # so hard links within the parent are deducted only once.
 account_project_paths() {
-  if [[ ! -s "$NODE_MODULES_FILE" && ! -s "$BUILDS_FILE" ]]; then
+  local projects=() bytes risk path desc cmd project covered kb
+  while IFS=$'\t' read -r kb project; do projects+=("$project"); done < <(picker_rows)
+  if [[ -z "${projects[0]:-}" ]]; then
     cat "$OPPS_FILE"
     return
   fi
-  local projects=() bytes risk path desc cmd project covered kb
-  while IFS=$'\t' read -r kb project; do projects+=("$project"); done < <(cat "$NODE_MODULES_FILE" "$BUILDS_FILE")
   while IFS=$'\037' read -r bytes risk path desc cmd; do
     if [[ -n "$path" && "$risk" != TWEAK ]]; then
       covered=""
@@ -2421,16 +2515,16 @@ build_items() {
   # twice); the small ones become a statistic, the rest become items. \037 as
   # separator: read would collapse consecutive tabs, and the path may be empty.
   kept=$(sort -t$'\t' -k1,1nr <<< "$kept" | awk -F'\t' '!seen[$4]++')
-  SMALL_STATS=$(awk -F'\t' -v min="$MIN_SUMMARY_BYTES" -v deps="$NODE_MODULES_ACTION" -v builds="$BUILDS_ACTION" '
-    $2 != "TWEAK" && $5 != deps && $5 != builds && $1 < min { n[$2]++; b[$2] += $1 }
+  SMALL_STATS=$(awk -F'\t' -v min="$MIN_SUMMARY_BYTES" '
+    $2 != "TWEAK" && $5 !~ /^# Choose .* in the interactive menu/ && $1 < min { n[$2]++; b[$2] += $1 }
     END { for (r in n) printf "%s\t%d\t%.0f\n", r, n[r], b[r] }
   ' <<< "$kept")
   while IFS=$'\037' read -r g bytes risk path desc cmd; do
     [[ -n "$risk" ]] || continue
     IT_BYTES+=("$bytes"); IT_RISK+=("$risk"); IT_PATH+=("$path")
     IT_DESC+=("$desc"); IT_CMD+=("$cmd"); IT_DONE+=(0); IT_SHARED+=(0)
-  done < <(awk -F'\t' -v OFS=$'\037' -v min="$MIN_SUMMARY_BYTES" -v deps="$NODE_MODULES_ACTION" -v builds="$BUILDS_ACTION" '
-      $2 != "TWEAK" && $5 != deps && $5 != builds && $1 < min { next }
+  done < <(awk -F'\t' -v OFS=$'\037' -v min="$MIN_SUMMARY_BYTES" '
+      $2 != "TWEAK" && $5 !~ /^# Choose .* in the interactive menu/ && $1 < min { next }
       { g = ($2 == "SAFE") ? 1 : ($2 == "MODERATE") ? 2 : ($2 == "REVIEW") ? 3 : 4
         print g, $1, $2, $3, $4, $5 }
     ' <<< "$kept" | sort -s -t$'\037' -k1,1n)
@@ -2919,7 +3013,12 @@ enter_project_parent() {
   cd -P -- "${parent:-/}" || return 1
   expected="${PROJECT_PHYSICAL_ROOT%/}${parent#"$root"}"
   [[ "$PWD" == "${expected:-/}" ]] || return 1
-  [[ -d "$leaf" && ! -L "$leaf" ]] || return 1
+  [[ -e "$leaf" && ! -L "$leaf" ]] || return 1
+  if [[ "$action" == "$NATIVE_ACTION" ]]; then
+    [[ "${PWD##*/}" == build || "${PWD##*/}" == builds ]] && native_project "${PWD%/*}"
+    return
+  fi
+  [[ -d "$leaf" ]] || return 1
   if [[ "$action" == "$NODE_MODULES_ACTION" ]]; then
     [[ "$leaf" == node_modules ]]
   else
@@ -2985,6 +3084,9 @@ check_folder() {
   if ! (enter_project_parent "$1" "$2"); then PROBLEM="moved or changed since the scan"
   elif folder_in_use "$1"; then PROBLEM="in use by a running program"
   else PROBLEM=$(git_problem "$1"); fi
+  if [[ -z "$PROBLEM" && "$2" == "$NATIVE_ACTION" && -n "$(find "$1" -name .git -prune -print 2>/dev/null | sed -n 1p)" ]]; then
+    PROBLEM="holds a git repository"
+  fi
   [[ -z "$PROBLEM" ]]
 }
 
@@ -3054,6 +3156,17 @@ project_context() {
   fi
 }
 
+# What the picker says about a folder, below its name
+picker_context() {
+  local packages
+  if [[ "$2" == "$NATIVE_ACTION" ]]; then
+    packages=$(release_packages "$1")
+    [[ -z "$packages" ]] || printf '         %sHolds packages: %s%s\n' "$C_YELLOW" "$packages" "$C_RESET"
+  else
+    project_context "$1"
+  fi
+}
+
 set_item_bytes() {
   local i="$1" bytes="$2" delta
   delta=$((bytes - IT_BYTES[i]))
@@ -3068,11 +3181,10 @@ set_item_bytes() {
 # Refresh only the original candidates. Keep menu numbers stable, including
 # when the user selected several actions in the same prompt.
 refresh_project_items() {
-  local action file remaining kb path sizes i kind count bytes
-  [[ -s "$NODE_MODULES_FILE" || -s "$BUILDS_FILE" ]] || return 0
-  for file in "$NODE_MODULES_FILE" "$BUILDS_FILE"; do
-    action="$NODE_MODULES_ACTION"
-    [[ "$file" == "$BUILDS_FILE" ]] && action="$BUILDS_ACTION"
+  local action file remaining kb path sizes i n count bytes
+  [[ -n "$(picker_rows)" ]] || return 0
+  for action in "${PICKERS[@]}"; do
+    file=$(picker_file "$action")
     remaining=""
     while IFS=$'\t' read -r kb path; do
       (enter_project_parent "$path" "$action") && remaining+="$path"$'\n'
@@ -3081,23 +3193,37 @@ refresh_project_items() {
   done
   sizes=$(project_group_sizes)
   for ((i=0; i<${#IT_CMD[@]}; i++)); do
-    case "${IT_CMD[i]}" in
-      "$NODE_MODULES_ACTION") kind=node_modules ;;
-      "$BUILDS_ACTION") kind="Build artifacts" ;;
-      *) continue ;;
-    esac
-    read -r count bytes <<< "$(awk -F'\t' -v k="$kind" '$1 == k {print $2, $3}' <<< "$sizes")"
+    is_project_action "${IT_CMD[i]}" || continue
+    for ((n = 0; n < ${#PICKERS[@]}; n++)); do [[ "${PICKERS[n]}" == "${IT_CMD[i]}" ]] && break; done
+    read -r count bytes <<< "$(awk -F'\t' -v n="$n" '$1 == n {print $2, $3}' <<< "$sizes")"
     set_item_bytes "$i" "${bytes:-0}"
-    IT_DESC[i]="$kind: ${count:-0} project folder(s)"
+    IT_DESC[i]=$(picker_desc "${IT_CMD[i]}" "${count:-0}")
     IT_DONE[i]=$(( ${count:-0} == 0 ))
   done
 }
 
+# "older 30" → indexes of the rows whose last change is over 30 days old.
+# parse_age <answer> <last change of each row>...
+parse_age() {
+  local days limit i=0
+  [[ "$1" =~ ^[[:space:]]*older[[:space:]]+0*([0-9]{1,5})[[:space:]]*$ ]] || return 1
+  days=${BASH_REMATCH[1]}
+  shift
+  limit=$(($(date +%s) - days * 86400))
+  while [[ $# -gt 0 ]]; do
+    [[ $1 -gt 0 && $1 -lt $limit ]] && echo "$i"
+    i=$((i + 1))
+    shift
+  done
+}
+
 select_project_folders() {
-  local item="$1" action="${IT_CMD[$1]}" file="$NODE_MODULES_FILE" title="Project node_modules"
+  local item="$1" action="${IT_CMD[$1]}" file title ages=() how="1 3-5" packages=""
   local paths=() kb path modified line sel i chosen="" available=0 size="size unavailable"
   local parent device devices=" " disks=() expected=0 chosen_paths=() shared refused=0
-  if [[ "$action" == "$BUILDS_ACTION" ]]; then file="$BUILDS_FILE"; title="Build artifacts"; fi
+  file=$(picker_file "$action")
+  title=${IT_DESC[item]%%:*}
+  [[ "$action" != "$NODE_MODULES_ACTION" ]] || title="Project node_modules"
   out ""
   printf '  %s%s%s\n' "$C_BOLD" "$title" "$C_RESET"
   load_open_files
@@ -3110,7 +3236,10 @@ select_project_folders() {
       printf '         %sKept: %s%s\n' "$C_YELLOW" "$PROBLEM" "$C_RESET"
       continue
     fi
-    if [[ $OS == macos ]]; then
+    if [[ "$action" == "$NATIVE_ACTION" ]]; then
+      ages+=("$(newest_change "$path")")
+      modified=$(date_of "${ages[available]}")
+    elif [[ $OS == macos ]]; then
       modified=$(stat -f '%Sm' -t '%Y-%m-%d' "$path" 2>/dev/null)
     else
       modified=$(stat -c '%y' "$path" 2>/dev/null)
@@ -3119,8 +3248,9 @@ select_project_folders() {
     available=$((available + 1))
     printf '  %3d. %10s  %-10s  %s\n' "$available" "$(human_bytes "$((kb * 1024))")" \
       "${modified%% *}" "$(tilde "$path")"
-    project_context "$path"
+    picker_context "$path" "$action"
   done < "$file"
+  [[ -z "${ages[0]:-}" ]] || how="1 3-5, or older 30 for days without changes"
   if [[ $available -eq 0 ]]; then
     if [[ $refused -gt 0 ]]; then note "  None of these folders can be removed now."
     else note "  No scanned folders remain in this group."; fi
@@ -3128,8 +3258,13 @@ select_project_folders() {
     return 0
   fi
   while :; do
-    printf '  Choose folders (e.g. 1 3-5, Enter to go back): '
+    printf '  Choose folders (e.g. %s, Enter to go back): ' "$how"
     IFS= read -r line && [[ -n "$line" ]] || return 0
+    if [[ -n "${ages[0]:-}" ]] && sel=$(parse_age "$line" "${ages[@]}"); then
+      [[ -z "$sel" ]] || break
+      note "  None is that old."
+      continue
+    fi
     if sel=$(parse_selection "$line" "$available"); then break; fi
     printf '  Invalid selection. Choose numbers from 1 to %d.\n' "$available"
   done
@@ -3138,6 +3273,7 @@ select_project_folders() {
     chosen+="$path"$'\n'
     chosen_paths+=("$path")
     printf '    rm -rf -- %q\n' "$path"
+    [[ "$action" != "$NATIVE_ACTION" || -z "$(release_packages "$path")" ]] || packages=1
   done
   if kb=$(printf '%s' "$chosen" | group_size_kb); then
     expected=$((kb * 1024))
@@ -3153,7 +3289,13 @@ select_project_folders() {
   fi
   [[ $OPEN_KNOWN -eq 1 ]] || \
     out "  ${C_YELLOW}⚠ Couldn't check which folders are in use (lsof is missing or failed). Close what uses them first.${C_RESET}"
-  confirm "Remove the selected folders ($size)?" || { note "  Nothing was removed."; return 0; }
+  [[ -z "$packages" ]] || \
+    out "  ${C_YELLOW}⚠ Some of them hold packages or archives. A new build may not give you the same ones.${C_RESET}"
+  if [[ "${IT_RISK[item]}" == REVIEW ]]; then
+    confirm "${C_RED}Remove the selected folders ($size)? What you delete won't come back.${C_RESET}" "yes" || { note "  Nothing was removed."; return 0; }
+  else
+    confirm "Remove the selected folders ($size)?" || { note "  Nothing was removed."; return 0; }
+  fi
   # The answer may have taken a while
   load_open_files
   for i in $sel; do

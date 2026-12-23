@@ -185,7 +185,7 @@ Each section only shows up if it exists on your machine — no Docker installed,
 | **Homebrew** | Conservative **and** aggressive dry-runs, with the real gain of each; Cellar size and orphaned dependencies | same, if installed |
 | **Containers** | Docker, OrbStack, Colima, Lima | Docker (incl. `/var/lib/containerd`), Podman |
 | **Dev caches** | `.npm` (npm cache and npx packages apart: `npm cache clean` leaves the second), each pnpm store (with the pnpm version that prunes it, found through `mise` if needed), `.yarn`, `.gradle`, `.m2`, `.cargo`, `.rustup`, `.nvm`, `.bun`, `go/pkg/mod`, `.cocoapods`, `.minikube`, `.vagrant.d`, Claude Code (old versions and transcripts)… | same + `.conda`, `.nv`, pipenv virtualenvs, `pip --user` packages |
-| **Projects** | Selective cleanup of `node_modules`, `.next`, `.nuxt`, `.svelte-kit`, `.turbo`, `.parcel-cache` and Rust/Maven `target/`. Git activity, dependency restore commands and linked worktrees | same |
+| **Projects** | Selective cleanup of `node_modules`, `.next`, `.nuxt`, `.svelte-kit`, `.turbo`, `.parcel-cache` and Rust/Maven `target/`. Old builds in the `build/` and `builds/` of Godot, Xcode, Gradle and Flutter projects, one by one. Git activity, dependency restore commands and linked worktrees | same |
 | **Strays** | Single files > 1 GB | same |
 
 ---
@@ -209,7 +209,7 @@ no app recreates that on its own, only cloning again does.
 The summary also **dedups by containment**: if a folder and one of its subfolders are
 both registered, their bytes count once. No adding up to 400 GB on a 460 GB disk.
 Items under 50 MB collapse into a single line per level ("+5 smaller items").
-Both project pickers stay available even for small folders. If Downloads contains
+The project pickers stay available even for small folders. If Downloads contains
 a project, the summary assigns its dependency and build bytes to the project
 groups and shows the remaining bytes under Downloads.
 
@@ -243,11 +243,15 @@ The contract is short:
 - **A tool that doesn't run isn't offered.** If `npm`, `pip` or `go` is missing, or is a
   version manager shim with no version behind it, the item shows up as *manual* with the reason.
 - **Project dependencies and builds require a selection.** The bulk SAFE action
-  skips both pickers. Restore dependencies with the project's package manager.
+  skips the pickers. Restore dependencies with the project's package manager.
 - **It checks project folders twice.** When it lists them and again right before deleting,
   it leaves out the ones a running program has open (`lsof`), the ones with files tracked
   by git and the ones that changed since the scan, and says why. Without `lsof`, it warns
   that it couldn't check.
+- **Old game and app builds are your call.** They are **REVIEW**, chosen one by one, with the
+  date of the last change and a warning on the ones that hold packages (`.ipa`, `.aab`,
+  `.xcarchive`…): a new build may not give you the same signed file. `older 30` picks the
+  ones without changes for 30 days.
 - **Folder names stay literal in the project picker.** It passes paths as
   arguments. For cleanup commands interpreted by a shell, the menu checks
   registered paths for double quotes, `$`, backticks and backslashes.
