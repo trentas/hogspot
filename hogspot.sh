@@ -805,6 +805,73 @@ remove_linked_worktrees() {
   done < <(find "$1" -name node_modules -prune -o -name .git -type f -print0 2>/dev/null)
 }
 
+# Repository of a linked worktree
+worktree_main() {
+  local gitdir
+  gitdir=$(sed -n 's/^gitdir: //p' "$1/.git" 2>/dev/null)
+  [[ "$gitdir" == /* ]] || gitdir="$1/$gitdir"   # git >= 2.48 accepts a relative path
+  gitdir="${gitdir%/worktrees/*}"
+  printf '%s\n' "${gitdir%/.git}"
+}
+
+# git in a worktree, without rewriting its index or starting a monitor
+wt_git() {
+  local wt="$1"
+  shift
+  as_home_owner git --no-optional-locks -c core.fsmonitor=false -C "$wt" "$@" 2>/dev/null
+}
+
+# Local changes and where the commits are
+worktree_info() {
+  local changes unpushed base info
+  changes=$(wt_git "$1" status --porcelain | wc -l)
+  info="$((changes + 0)) local change(s)"
+  unpushed=$(wt_git "$1" rev-list --count HEAD --not --remotes)
+  [[ ${unpushed:-0} -eq 0 ]] || info+=", $unpushed commit(s) on no remote"
+  base=$(wt_git "$1" symbolic-ref -q --short refs/remotes/origin/HEAD) ||
+    for base in origin/main origin/master main master ""; do
+      [[ -z "$base" ]] || wt_git "$1" rev-parse -q --verify "$base^{commit}" >/dev/null && break
+    done
+  if [[ -n "$base" ]] && wt_git "$1" merge-base --is-ancestor HEAD "$base"; then info+=", already in $base"; fi
+  printf '%s\n' "$info"
+}
+
+# Files git ignores that look like data and not like something a build makes
+ignored_data() {
+  local file
+  find "$1" \( -name .git -o -name node_modules -o -name dist -o -name coverage -o -name .next -o -name .nuxt \
+      -o -name .turbo -o -name target -o -name .venv -o -name DerivedData -o -name .godot \) -prune -o \
+      \( -path '*/.wrangler/state' -prune -o -type f \( -name '.env*' -o -name '*.sqlite' -o -name '*.sqlite3' -o -name '*.db' \) \) \
+      -print0 2>/dev/null \
+    | { wt_git "$1" check-ignore -z --stdin
+        # 1 means that none is ignored; anything else, that git didn't answer
+        [[ $? -le 1 ]] || printf 'files that git could not check\0'; } \
+    | while IFS= read -r -d '' file; do printf '%s\n' "${file#"$1/"}"; done
+}
+
+# Why this worktree can't simply go (nothing when it can). git itself only
+# refuses local changes: ignored files go without a question, and so do the
+# commits of a detached HEAD. Call load_open_files first.
+worktree_problem() {
+  local gitdir changes data unpushed
+  if ! changes=$(wt_git "$1" status --porcelain); then echo "git can't read this worktree"; return; fi
+  [[ -z "$changes" ]] || { echo "It has local changes"; return; }
+  if ! wt_git "$1" symbolic-ref -q HEAD >/dev/null; then
+    unpushed=$(wt_git "$1" rev-list -n 1 HEAD --not --remotes --branches --tags) || unpushed=unknown
+    [[ -z "$unpushed" ]] || { echo "It has commits on no branch, which would be lost"; return; }
+  fi
+  gitdir=$(wt_git "$1" rev-parse --git-dir)
+  [[ ! -e "$gitdir/locked" ]] || { echo "It is locked (git worktree unlock)"; return; }
+  data=$(ignored_data "$1")
+  if [[ -n "$data" ]]; then
+    printf 'It has data that git ignores and would delete: %s\n' \
+      "$(awk 'NR <= 3 { printf "%s%s", (NR > 1 ? ", " : ""), $0 } END { if (NR > 3) printf " and %d more", NR - 3 }' <<< "$data")"
+    return
+  fi
+  folder_in_use "$1" && echo "It is in use by a running program"
+  return 0
+}
+
 # Does this folder hold a project that writes its builds to build/ or builds/?
 # The names alone are too common.
 native_project() {
@@ -858,7 +925,7 @@ date_of() {
 # Worktrees count whole as REVIEW; what is inside them is not counted
 # again in the node_modules/builds totals.
 scan_projects() {
-  local list="" p gitdir wts="" nm_list="" art_list="" native="" kb wt main ct days dirty info now wt_cmd
+  local list="" p gitdir wts="" nm_list="" art_list="" native="" kb wt main ct days info now wt_cmd problem
   local n count bytes file action home_prune=()
   [[ -n "$PROJECT_PHYSICAL_ROOT" ]] || { register_blind "Projects: cannot open the scan root"; return; }
   if [[ $PROJECTS_ONLY -eq 0 || "$PROJECT_PHYSICAL_ROOT" == "$(cd -P -- "$HOME" && pwd -P)" ]]; then
@@ -920,24 +987,24 @@ scan_projects() {
     out ""
     note "Git worktrees (each one is a full checkout, with its own node_modules):"
     now=$(date +%s)
+    load_open_files
     while IFS= read -r wt; do
       [[ -n "$wt" ]] && du -sk "$wt" 2>/dev/null
     done <<< "$wts" \
       | sort -rn \
       | while IFS=$'\t' read -r kb wt; do
-          gitdir=$(sed -n 's/^gitdir: //p' "$wt/.git" 2>/dev/null)
-          [[ "$gitdir" == /* ]] || gitdir="$wt/$gitdir"   # git >= 2.48 accepts a relative path
-          main="${gitdir%/worktrees/*}"; main="${main%/.git}"
+          main=$(worktree_main "$wt")
           ct=$(git -C "$wt" log -1 --format=%ct 2>/dev/null)
           days=$(( (now - ${ct:-$now}) / 86400 ))
-          # --no-optional-locks: status doesn't rewrite .git/index (read-only)
-          dirty=$(git -C "$wt" --no-optional-locks status --porcelain 2>/dev/null | wc -l)
           if [[ $days -eq 0 ]]; then info="last commit today"; else info="last commit ${days}d ago"; fi
-          info+=", $((dirty + 0)) local change(s)"
+          info+=", $(worktree_info "$wt")"
+          problem=$(worktree_problem "$wt")
           printf '  %8s  %s%s%s  %s(%s)%s\n' "$(human_bytes $((kb * 1024)))" \
             "$C_DIM" "$wt" "$C_RESET" "$C_DIM" "$info" "$C_RESET"
-          wt_cmd="git -C \"$main\" worktree remove \"$wt\"  # --force discards local changes"
-          shell_safe "$main" || wt_cmd="# remove it with git: $wt_cmd"
+          [[ -z "$problem" ]] || printf '            %s%s%s\n' "$C_YELLOW" "$problem" "$C_RESET"
+          wt_cmd="git -C \"$main\" worktree remove \"$wt\"  # its branch and commits stay in the repository"
+          shell_safe "$main" || problem="remove it with git"
+          [[ -z "$problem" ]] || wt_cmd="# $problem. The command is: ${wt_cmd%%  \#*}"
           register_opp "$((kb * 1024))" "REVIEW" "$wt" "Git worktree: $(basename "$wt") ($info)" "$wt_cmd"
         done
   fi
@@ -2748,10 +2815,28 @@ free_delta() {
   printf '  %sFree now (%s): %s (%s)%s\n' "$C_BOLD" "$1" "$(human_bytes "$((after * 1024))")" "$change" "$C_RESET"
 }
 
+# How much of these files (separated by NUL) is in blocks that some other file
+# also uses. No command of macOS says it, but the system can: this is
+# getattrlist(2) with ATTR_CMNEXT_PRIVATESIZE, through the perl it comes with.
+# Two clones that go together count as shared: the estimate errs on the low side.
+apfs_shared_kb() {
+  [[ -x /usr/bin/perl ]] || { echo 0; return; }
+  # shellcheck disable=SC2016  # perl variables
+  /usr/bin/perl -0 -ne '
+    chomp; my @st = lstat or next;
+    my $used = $st[12] * 512;
+    # struct attrlist: 5 groups, only forkattr set; the answer is a length and an off_t
+    my ($ask, $answer) = (pack("SSL5", 5, 0, 0, 0, 0, 0, 0x8), "\0" x 16);
+    syscall(220, $_, $ask, $answer, 16, 0x21) == 0 or next;
+    my $own = unpack("q", substr($answer, 4, 8));
+    $shared += $used - $own if $own >= 0 && $own < $used;
+    END { printf "%d\n", $shared / 1024 }' 2>/dev/null
+}
+
 # shared_kb <folder>... — how much of these folders may stay on disk after they
-# are deleted, because something else uses the same data: hard links and, on
-# Btrfs, clones and snapshots (mise and pnpm install from their cache this way).
-# APFS clones can't be measured, nor Btrfs compression without root.
+# are deleted, because something else uses the same data: hard links, clones and,
+# on Btrfs, snapshots (mise and pnpm install from their cache this way).
+# Btrfs compression can't be measured without root.
 shared_kb() {
   local links clones=0 btrfs
   # "file links blocks": it stays when it has more links than the ones in here
@@ -2760,6 +2845,7 @@ shared_kb() {
     else find "$@" -type f -links +1 -printf '%D:%i %n %b\n' 2>/dev/null; fi \
       | awk '{ here[$1]++; links[$1] = $2; blocks[$1] = $3 }
              END { for (f in here) if (links[f] > here[f]) s += blocks[f]; printf "%.0f\n", s / 2 }')
+  [[ $OS == macos ]] && clones=$(find "$@" -type f -links 1 -print0 2>/dev/null | apfs_shared_kb)
   if [[ $OS == linux && "$(stat -f -c %T "$1" 2>/dev/null)" == btrfs ]] \
      && btrfs=$(btrfs_bin); then
     # Columns: total, exclusive, shared within the set, name
@@ -3116,7 +3202,7 @@ show_item() {
 
 # Runs the (already confirmed) items by index and shows how much the disk gained
 run_items() {
-  local i code rc main label="disk" expected=0 disks=()
+  local i code rc main label="disk" expected=0 disks=() wt problem repo="" branch="" commit=""
   main=$(main_fs_path)
   if [[ $PROJECTS_ONLY -eq 1 ]]; then
     main="$PROJECT_ROOT"; label=$(tilde "$main")
@@ -3128,6 +3214,20 @@ run_items() {
   for i in "$@"; do
     code=$(cmd_code "${IT_CMD[$i]}")
     out ""
+    wt=""
+    if [[ "$code" == "git -C "*" worktree remove "* ]]; then
+      # Things may have changed since the scan
+      wt="${IT_PATH[i]}"
+      load_open_files
+      problem=$(worktree_problem "$wt")
+      if [[ -n "$problem" ]]; then
+        printf '  %s⚠ %s was kept. %s.%s\n' "$C_YELLOW" "$(tilde "$wt")" "$problem" "$C_RESET"
+        continue
+      fi
+      repo=$(worktree_main "$wt")
+      branch=$(wt_git "$wt" symbolic-ref -q HEAD)
+      commit=$(wt_git "$wt" rev-parse HEAD)
+    fi
     printf '  %s$ %s%s\n' "$C_BOLD" "$code" "$C_RESET"
     if [[ "$code" == sudo\ * ]]; then bash -c "$code"; else as_home_owner bash -c "$code"; fi
     rc=$?
@@ -3137,6 +3237,14 @@ run_items() {
       set_item_bytes "$i" 0
       IT_DONE[i]=1
       printf '  %s✓ %s%s\n' "$C_GREEN" "${IT_DESC[$i]}" "$C_RESET"
+      if [[ -n "$wt" && -n "$branch" ]]; then
+        if [[ "$(wt_git "$repo" rev-parse -q --verify "$branch")" == "$commit" ]]; then
+          note "    The branch ${branch#refs/heads/} is still at ${commit:0:9}."
+        else
+          printf '  %s⚠ The branch %s is not at %s anymore. To bring it back: git branch <name> %s%s\n' \
+            "$C_YELLOW" "${branch#refs/heads/}" "${commit:0:9}" "$commit" "$C_RESET"
+        fi
+      fi
     else
       printf '  %s✗ %s — exited with code %d%s\n' "$C_RED" "${IT_DESC[$i]}" "$rc" "$C_RESET"
     fi

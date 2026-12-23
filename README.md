@@ -235,8 +235,8 @@ The contract is short:
   and any command with a blank (`<id>`, `<project>`) show up
   as *manual*: hogspot shows the instruction and runs nothing.
 - **It discounts what wouldn't come back.** When you choose an item, it measures what the
-  folder shares with other files — hard links and, on Btrfs, clones and snapshots — and takes
-  it off the estimate. APFS clones and Btrfs compression can't be measured this way.
+  folder shares with other files — hard links, clones (APFS and Btrfs) and Btrfs snapshots —
+  and takes it off the estimate. Btrfs compression can't be measured this way.
 - **It checks what you really got back.** After cleaning, it waits for the disk to update
   and compares. If the gain is below 80% of the estimate, it says so and points to the likely
   cause, such as Btrfs snapshots that still hold the deleted files.
@@ -257,6 +257,10 @@ The contract is short:
   hogspot also leaves out any session folder created or changed since the oldest Claude Code
   still running started. For the rest, it counts the git repositories with uncommitted
   changes or commits on no remote before you choose.
+- **A git worktree goes only when nothing is lost with it.** Local changes, commits on no
+  branch, a lock, a program using it or ignored data (`.env`, `.wrangler/state`, SQLite files)
+  turn it into a *manual* item that says why. It never uses `--force`, and confirms afterwards
+  that the branch is where it was.
 - **Folder names stay literal in the project picker.** It passes paths as
   arguments. For cleanup commands interpreted by a shell, the menu checks
   registered paths for double quotes, `$`, backticks and backslashes.
